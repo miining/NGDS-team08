@@ -38,6 +38,10 @@ mcp:
   lokiUrl: http://loki.ngds-monitoring:3100
   # 장애 주입 tool(inject_fault·clear_faults·fault_status). true면 SA mcp로 뜬다 → 관리자가 make cluster-init로 SA·Role을 먼저 만들어야 한다
   faultTools: true
+  # inject_fault·clear_faults는 Cloudflare Access JWT(Cf-Access-Jwt-Assertion)가 있어야 돈다.
+  # accessAud: Access 애플리케이션 AUD 태그(비우면 aud 검사 생략), faultAllowedEmails: 허용 이메일 쉼표 목록(비우면 Access 통과자 전원)
+  accessAud: ""
+  faultAllowedEmails: ""
   resources:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {cpu: 500m, memory: 512Mi}

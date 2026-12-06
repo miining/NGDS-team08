@@ -10,6 +10,7 @@ dependencies = [
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
     "kubernetes==37.0.3",
+    "pyjwt[crypto]==2.15.1",
 ]
 
 [tool.uv]

@@ -139,8 +139,10 @@ MCP 클라이언트에서도 같은 장애를 넣고 뺄 수 있다. 통제된 �
 | `fault_status()` | 현재 postgres limit과 기본값 비교, 부하 파드, 채운 파일 유무 |
 
 - 켜고 끄기: `mcp.faultTools` (기본 `true`). `false`면 tool이 등록되지 않고, mcp 파드는 기본 SA에 토큰도 마운트하지 않는다.
+- 인증: `inject_fault`·`clear_faults`는 요청에 유효한 Cloudflare Access JWT(`Cf-Access-Jwt-Assertion` 헤더)가 있을 때만 돈다. 즉 `https://mcp.sh1220.com/mcp`를 거친 호출만 된다. `https://sh1220.cloudflareaccess.com/cdn-cgi/access/certs`의 키로 RS256 서명을 검증하고 `iss`·`exp`를 본다. `mcp.accessAud`를 넣으면 `aud`도, `mcp.faultAllowedEmails`(쉼표 목록)를 넣으면 `email`도 검사한다. 호출자는 mcp 파드 로그에 남는다. `fault_status`와 조회 tool 9개는 헤더 없이 된다(stdio, port-forward도 가능).
 - helm을 쓰지 않는다. SA `mcp`로 postgres StatefulSet의 컨테이너 limit만 strategic merge patch하고 rollout을 기다린다. 복원값은 차트가 넣는 `PG_DEFAULT_CPU_LIMIT`·`PG_DEFAULT_MEM_LIMIT`(= `postgres.resources.limits`)이다.
 - SA·Role은 차트가 만들지 않는다(앱 러너 `ngds-ci`는 RBAC를 못 만든다). `faultTools: true`로 배포하기 전에 관리자가 `make cluster-init`로 `cluster/namespace-rbac.yaml`의 SA `mcp`·Role `ngds-mcp-faults`를 먼저 적용해야 한다. SA가 없으면 mcp 파드가 생성되지 않는다.
+- 같은 `make cluster-init`가 ValidatingAdmissionPolicy `ngds-mcp-load-pods`(k8s 1.30+)도 적용한다. SA `mcp`는 이름 `pgload-*`, 라벨 `fault=load`, `postgres:16` 컨테이너 하나, 볼륨 없음, `automountServiceAccountToken: false`, host 네임스페이스 없음, Secret 참조 env 없음인 파드만 만들 수 있다.
 - `make fault-*`로 넣은 장애는 `make fault-clear`로 뺀다. 스크립트는 helm 값을 바꾸므로 mcp 파드의 `PG_DEFAULT_*`도 같이 바뀐다.
 
 ## 파일 설명
@@ -149,7 +151,7 @@ MCP 클라이언트에서도 같은 장애를 넣고 뺄 수 있다. 통제된 �
 | 파일 | 용도 |
 |---|---|
 | `Makefile` | `image`, `deploy`, `seed`, `up`, `pf`, `mcp-dev`, `fault-*`, `status`, `down` |
-| `pyproject.toml`, `uv.lock` | Python 의존성(fastmcp, neo4j, httpx, pyyaml, python-dotenv, kubernetes). lock으로 이미지 빌드를 재현 |
+| `pyproject.toml`, `uv.lock` | Python 의존성(fastmcp, neo4j, httpx, pyyaml, python-dotenv, kubernetes, pyjwt). lock으로 이미지 빌드를 재현 |
 | `Dockerfile` | python:3.13-slim + uv, 비루트 유저, `/health` HEALTHCHECK. `python src/server.py`로 직접 실행 |
 | `.env.example` | 로컬 실행용 백엔드 주소와 대상 namespace/pod/mountpoint |
 
@@ -158,6 +160,7 @@ MCP 클라이언트에서도 같은 장애를 넣고 뺄 수 있다. 통제된 �
 |---|---|
 | `server.py` | FastMCP 인스턴스, `instructions`(STEP 순서), 조회 tool 9개 + 장애 주입 tool 3개(`ENABLE_FAULT_TOOLS=true`일 때만), `/health`. `get_diagnosis`의 Cypher도 여기 있다 |
 | `faults.py` | 장애 주입 구현. Kubernetes API(in-cluster SA)로 StatefulSet 패치, postgres-0 exec, 부하 파드 생성·삭제 |
+| `access.py` | 장애 주입 tool의 Cloudflare Access JWT 검증(JWKS 캐시, `iss`·`exp`·선택적 `aud`·이메일 허용 목록) |
 | `health.py` | `check_health` 구현. probe를 병렬 실행하고 임계값으로 ok/warn/anomaly 판정, 이상 probe 정렬 |
 | `catalog.py` | catalog YAML 로드, 플레이스홀더(`{namespace}{pod}{container}{window}{mountpoint}`) 치환 |
 | `prom_client.py` | Prometheus instant / range 쿼리 |
@@ -204,7 +207,7 @@ MCP 클라이언트에서도 같은 장애를 넣고 뺄 수 있다. 통제된 �
 ### `cluster/` (관리자)
 | 파일 | 용도 |
 |---|---|
-| `namespace-rbac.yaml` | 네임스페이스 2개(PSA 라벨), 팀원(`ngds-devs`)·앱 러너(`ngds-ci`) Role, MCP 장애 주입용 SA `mcp`·Role `ngds-mcp-faults` |
+| `namespace-rbac.yaml` | 네임스페이스 2개(PSA 라벨), 팀원(`ngds-devs`)·앱 러너(`ngds-ci`) Role, MCP 장애 주입용 SA `mcp`·Role `ngds-mcp-faults`·ValidatingAdmissionPolicy `ngds-mcp-load-pods` |
 | `issue-kubeconfig.sh` | CSR API로 90일 kubeconfig 발급 |
 | `runner-setup.sh` | 앱 러너 LXC 112 등록·kubeconfig 갱신 |
 

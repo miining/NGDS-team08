@@ -29,3 +29,6 @@ ENABLE_FAULT_TOOLS = os.getenv("ENABLE_FAULT_TOOLS", "").lower() == "true"
 # postgres limits that clear_faults restores (chart: .Values.postgres.resources.limits)
 PG_DEFAULT_CPU_LIMIT = os.getenv("PG_DEFAULT_CPU_LIMIT", "1")
 PG_DEFAULT_MEM_LIMIT = os.getenv("PG_DEFAULT_MEM_LIMIT", "384Mi")
+# Cloudflare Access JWT check for inject_fault/clear_faults (access.py): optional aud tag, optional email allowlist
+CF_ACCESS_AUD = os.getenv("CF_ACCESS_AUD", "")
+FAULT_ALLOWED_EMAILS = {e.strip().lower() for e in os.getenv("FAULT_ALLOWED_EMAILS", "").split(",") if e.strip()}

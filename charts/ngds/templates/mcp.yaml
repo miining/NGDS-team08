@@ -59,6 +59,8 @@ spec:
             # clear_faults가 되돌릴 postgres limit (차트 기본값)
             - {name: PG_DEFAULT_CPU_LIMIT, value: {{ .Values.postgres.resources.limits.cpu | quote }}}
             - {name: PG_DEFAULT_MEM_LIMIT, value: {{ .Values.postgres.resources.limits.memory | quote }}}
+            - {name: CF_ACCESS_AUD, value: {{ .Values.mcp.accessAud | quote }}}
+            - {name: FAULT_ALLOWED_EMAILS, value: {{ .Values.mcp.faultAllowedEmails | quote }}}
             {{- end }}
           ports:
             - {name: http, containerPort: {{ .Values.mcp.port }}}
