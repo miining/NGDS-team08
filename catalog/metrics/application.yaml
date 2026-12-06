@@ -1,5 +1,5 @@
-# postgres_exporter (sidecar). pg_blocked_*, pg_backend_wait_*, pg_longest_query_* come from
-# custom queries in the exporter ConfigMap (charts/ngds/templates/postgres.yaml).
+# postgres_exporter (sidecar). pg_blocked_*, pg_backend_wait_*, pg_longest_query_*, pg_lock_waiting_*, pg_xid_*,
+# pg_xmin_holder_* come from custom queries in the exporter ConfigMap (charts/ngds/templates/postgres.yaml).
 layer: application
 metrics:
   pg_up:
@@ -62,3 +62,99 @@ metrics:
     unit: tps
     promql: |
       sum(rate(pg_stat_database_xact_commit{namespace="{namespace}",pod=~"{pod}"}[{window}]))
+  pg_backends_by_wait_event:
+    name: Active backends by wait event (type and name; CPU = not waiting)
+    unit: count
+    promql: |
+      sum by (wait_event_type, wait_event) (pg_backend_wait_backends{namespace="{namespace}",pod=~"{pod}"})
+
+  # connections (runtime-config-connection)
+  pg_conn_usage_ratio:
+    name: Connections in use / max_connections
+    unit: ratio
+    promql: |
+      sum(pg_stat_activity_count{namespace="{namespace}",pod=~"{pod}"}) / max(pg_settings_max_connections{namespace="{namespace}",pod=~"{pod}"})
+  pg_idle_backends:
+    name: Sessions idle (connected, no transaction)
+    unit: count
+    promql: |
+      sum(pg_stat_activity_count{namespace="{namespace}",pod=~"{pod}",state="idle"})
+  pg_idle_in_tx_backends:
+    name: Sessions idle in transaction (holding a transaction open)
+    unit: count
+    promql: |
+      sum(pg_stat_activity_count{namespace="{namespace}",pod=~"{pod}",state=~"idle in transaction.*"})
+
+  # locks (explicit-locking)
+  pg_lock_waiting_by_mode:
+    name: Lock requests waiting, by lock mode
+    unit: count
+    promql: |
+      sum by (mode) (pg_lock_waiting_backends{namespace="{namespace}",pod=~"{pod}"})
+  pg_access_exclusive_waiting:
+    name: ACCESS EXCLUSIVE lock requests waiting (DDL in the lock queue)
+    unit: count
+    promql: |
+      sum(pg_lock_waiting_backends{namespace="{namespace}",pod=~"{pod}",mode="AccessExclusiveLock"})
+
+  # WAL and checkpoints (wal-configuration)
+  pg_checkpoints_req:
+    name: Checkpoints requested (by WAL volume or CHECKPOINT) in window
+    unit: count
+    promql: |
+      sum(increase(pg_stat_bgwriter_checkpoints_req_total{namespace="{namespace}",pod=~"{pod}"}[{window}]))
+  pg_wal_bytes:
+    name: Size of pg_wal
+    unit: bytes
+    promql: |
+      max(pg_wal_size_bytes{namespace="{namespace}",pod=~"{pod}"})
+  pg_wal_over_max_ratio:
+    name: Size of pg_wal / max_wal_size (normally around 1)
+    unit: ratio
+    promql: |
+      max(pg_wal_size_bytes{namespace="{namespace}",pod=~"{pod}"}) / max(pg_settings_max_wal_size_bytes{namespace="{namespace}",pod=~"{pod}"})
+  pg_archive_failures:
+    name: Failed WAL archive attempts in window
+    unit: count
+    promql: |
+      sum(increase(pg_stat_archiver_failed_count{namespace="{namespace}",pod=~"{pod}"}[{window}]))
+  pg_inactive_slots:
+    name: Replication slots without a consumer
+    unit: count
+    promql: |
+      max(pg_xmin_holder_inactive_slots{namespace="{namespace}",pod=~"{pod}"})
+  pg_prepared_xacts:
+    name: Prepared (two-phase) transactions left open
+    unit: count
+    promql: |
+      max(pg_xmin_holder_prepared_xacts{namespace="{namespace}",pod=~"{pod}"})
+
+  # temp files (runtime-config-resource: work_mem, temp_file_limit)
+  pg_temp_bytes_rate:
+    name: Bytes written to temporary files per second
+    unit: bytes_per_second
+    promql: |
+      sum(rate(pg_stat_database_temp_bytes{namespace="{namespace}",pod=~"{pod}"}[{window}]))
+
+  # vacuum (routine-vacuuming)
+  pg_dead_tuple_ratio:
+    name: Dead rows / all rows in user tables
+    unit: ratio
+    promql: |
+      sum(pg_stat_user_tables_n_dead_tup{namespace="{namespace}",pod=~"{pod}"})
+      / clamp_min(sum(pg_stat_user_tables_n_dead_tup{namespace="{namespace}",pod=~"{pod}"}) + sum(pg_stat_user_tables_n_live_tup{namespace="{namespace}",pod=~"{pod}"}), 1)
+  pg_autovacuum_runs:
+    name: Autovacuum runs on user tables in window
+    unit: count
+    promql: |
+      sum(increase(pg_stat_user_tables_autovacuum_count{namespace="{namespace}",pod=~"{pod}"}[{window}]))
+  pg_xid_age:
+    name: Transaction ID age of the oldest database (XIDs since its last freeze)
+    unit: xids
+    promql: |
+      max(pg_xid_frozen_age{namespace="{namespace}",pod=~"{pod}"})
+  pg_oldest_xmin_age:
+    name: Age of the oldest snapshot held by a backend (holds back vacuum)
+    unit: xids
+    promql: |
+      max(pg_xid_oldest_xmin_age{namespace="{namespace}",pod=~"{pod}"})

@@ -21,7 +21,8 @@ import prom_client
 
 INSTRUCTIONS = """\
 Root-cause analysis for a PostgreSQL app on Kubernetes, across layers
-node -> kubernetes -> container -> application. Follow this order strictly:
+hardware -> hypervisor (Proxmox host) -> node (VM) -> kubernetes -> container -> application.
+Follow this order strictly:
 
 STEP 1  check_health  — narrow down which layer/probe is abnormal. Read the
         worst-first `attention` list; each row names an `enters_node`.
@@ -38,7 +39,14 @@ STEP 3  query_promql / query_logql — pull ONLY the metric_id/query_id the grap
 Do not diagnose from scores or raw data alone: the KG provides the causal evidence.
 Final answer: root-cause layer, root-cause node, the causal chain walked, and the
 metric/log values that confirmed each hop. Use list_* tools to discover valid ids.
+hypervisor/hardware nodes have no metrics (nothing scrapes the Proxmox hosts): reach them
+only through VM-side evidence (steal, disk latency, memory/IO pressure, node NotReady),
+report them as the likely root cause, and give the host-side check from their `action`.
 run_promql/run_logql are for ad-hoc confirmation only.
+Postgres log lines carry a SQLSTATE after the PID ("[123] 53300 FATAL: ..."; query_logql('pg_sqlstate_errors')
+lists them) and pg_backends_by_wait_event names what backends wait on: get_diagnosis(sqlstate=...) or
+get_diagnosis(wait_event=...) turns either into the KG node to start from. Cite a node's `refs`
+(PostgreSQL 16 manual) when you explain a postgres cause.
 """
 
 FAULT_INSTRUCTIONS = """
@@ -122,7 +130,64 @@ RETURN n {.*} AS node, branches, parents,
        collect(DISTINCT [x IN nodes(path) | x.id]) AS paths_to_root_causes"""
 
 
-def _diagnosis(node_id: str | None, symptom: str | None, metric_id: str | None) -> dict:
+CY_BY_SQLSTATE = """
+MATCH (e:ErrorCode {id: $code})
+OPTIONAL MATCH (e)-[:INDICATES]->(n:DiagNode)
+WITH e, collect(n {.id, .title, .layer, .gate}) AS entry_nodes
+OPTIONAL MATCH (c:ErrorCode {class: e.class})-[:INDICATES]->(m:DiagNode)
+RETURN e {.*} AS code, entry_nodes, collect(DISTINCT m {.id, .title, .layer, .gate, code: c.id}) AS same_class_nodes"""
+
+CY_BY_WAIT_EVENT = """
+MATCH (w:WaitEvent)-[:INDICATES]->(n:DiagNode)
+WHERE w.id = $ev OR toLower(w.name) = toLower($ev)
+RETURN w.id AS wait_event, collect(n {.id, .title, .layer, .gate}) AS entry_nodes"""
+
+CY_BY_WAIT_TYPE = """
+MATCH (w:WaitEvent {type: $type})-[:INDICATES]->(n:DiagNode)
+WITH n, collect(w.id) AS evs
+RETURN collect(n {.id, .title, .layer, .gate, wait_events: evs}) AS nodes"""
+
+
+def _by_sqlstate(code: str) -> dict:
+    rows = neo4j_client.read(CY_BY_SQLSTATE, code=code.strip().upper())
+    if not rows:
+        return {"error": f"unknown SQLSTATE {code!r} (5 characters, e.g. 53300)"}
+    r = rows[0]
+    out = {"sqlstate": r["code"], "entry_nodes": [_node(n) for n in r["entry_nodes"]], "_cypher": CY_BY_SQLSTATE.strip()}
+    if not out["entry_nodes"]:
+        # no node for this exact code: offer the nodes of the same SQLSTATE class (first two characters)
+        out["same_class_nodes"] = [_node(n) for n in r["same_class_nodes"]]
+        out["_hint"] = ("The KG has no node for this exact code; same_class_nodes share its class "
+                        f"({r['code'].get('class_name')})." if out["same_class_nodes"] else
+                        f"No KG node for this code or its class ({r['code'].get('class_name')}): usually an "
+                        "error in the client's SQL or data, not an infrastructure fault. Say so, and diagnose "
+                        "the other symptoms with check_health.")
+    return out
+
+
+def _by_wait_event(ev: str) -> dict:
+    rows = neo4j_client.read(CY_BY_WAIT_EVENT, ev=ev.strip())
+    rows = [r for r in rows if r["wait_event"]]
+    if rows:
+        return {"wait_events": [{"wait_event": r["wait_event"], "entry_nodes": [_node(n) for n in r["entry_nodes"]]}
+                                for r in rows], "_cypher": CY_BY_WAIT_EVENT.strip()}
+    # unknown name: fall back to its type ("IO:DataFileExtend" -> nodes for other IO events)
+    etype = ev.split(":", 1)[0].strip() if ":" in ev else ev.strip()
+    nodes = neo4j_client.read(CY_BY_WAIT_TYPE, type=etype)[0]["nodes"]
+    if nodes:
+        return {"wait_event": ev, "same_type_nodes": [_node(n) for n in nodes],
+                "_hint": f"No node for this exact event; these nodes cover other {etype} waits.",
+                "_cypher": CY_BY_WAIT_TYPE.strip()}
+    return {"error": f"no KG node for wait event {ev!r}; use 'Type:Name' as in pg_backends_by_wait_event, "
+                     "e.g. Lock:relation or IO:WALSync"}
+
+
+def _diagnosis(node_id: str | None, symptom: str | None, metric_id: str | None,
+               sqlstate: str | None = None, wait_event: str | None = None) -> dict:
+    if sqlstate:
+        return _by_sqlstate(sqlstate)
+    if wait_event:
+        return _by_wait_event(wait_event)
     if node_id:
         rows = neo4j_client.read(CY_NODE, id=node_id)
         if not rows:
@@ -158,13 +223,16 @@ def _diagnosis(node_id: str | None, symptom: str | None, metric_id: str | None) 
 
 
 @mcp.tool
-async def get_diagnosis(node_id: str | None = None, symptom: str | None = None, metric_id: str | None = None) -> dict:
+async def get_diagnosis(node_id: str | None = None, symptom: str | None = None, metric_id: str | None = None,
+                        sqlstate: str | None = None, wait_event: str | None = None) -> dict:
     """STEP 2. Traverse the causal knowledge graph in Neo4j (Cypher).
     - no args: entry nodes + summary of all nodes
     - symptom=... or metric_id=...: entry nodes that symptom/metric leads into
-    - node_id=...: full node (gate, note, action, terminal) + branches (symptom->cause edges,
-      each with `_next_step`: which metric to query and which gate to compare) + parents."""
-    return await asyncio.to_thread(_diagnosis, node_id, symptom, metric_id)
+    - sqlstate=... (e.g. '53300', from a postgres log line) or wait_event=... (e.g. 'Lock:relation',
+      from pg_backends_by_wait_event): the code's meaning and the nodes it points at
+    - node_id=...: full node (gate, note, action, terminal, refs to the PostgreSQL 16 manual) + branches
+      (symptom->cause edges, each with `_next_step`: which metric to query and which gate to compare) + parents."""
+    return await asyncio.to_thread(_diagnosis, node_id, symptom, metric_id, sqlstate, wait_event)
 
 
 # ---------- STEP 3 ----------

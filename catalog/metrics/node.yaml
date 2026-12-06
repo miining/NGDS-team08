@@ -25,8 +25,74 @@ metrics:
     unit: ratio
     promql: |
       1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[{window}]))
+
+  # 아래는 postgres 파드가 올라간 VM(k8s 노드)만 본다. node-exporter의 instance(노드 IP:9100)를
+  # kube_pod_info의 host_ip와 맞추고, 결과에 노드 이름(node) 라벨을 붙인다.
+  # VM 안에서 보이는 하이퍼바이저·하드웨어 증상: steal(호스트 CPU 경쟁), 디스크 지연, PSI(압박 지연 비율)
+  node_cpu_steal_ratio:
+    name: CPU time stolen by the hypervisor (postgres node, avg per CPU)
+    unit: ratio
+    promql: |
+      avg by (instance) (rate(node_cpu_seconds_total{mode="steal"}[{window}]))
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
+  node_cpu_pressure_ratio:
+    name: Share of time some tasks waited for CPU (PSI some, postgres node)
+    unit: ratio
+    promql: |
+      rate(node_pressure_cpu_waiting_seconds_total[{window}])
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
+  node_disk_write_latency_seconds:
+    name: Average disk write latency per device (postgres node)
+    unit: seconds
+    promql: |
+      (rate(node_disk_write_time_seconds_total{device!~"(loop|ram|nbd|sr|fd|zram|dm-).*"}[{window}])
+       / rate(node_disk_writes_completed_total{device!~"(loop|ram|nbd|sr|fd|zram|dm-).*"}[{window}]) > 0)
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
+  node_io_pressure_ratio:
+    name: Share of time all tasks stalled on IO (PSI full, postgres node)
+    unit: ratio
+    promql: |
+      rate(node_pressure_io_stalled_seconds_total[{window}])
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
   node_mem_avail_ratio:
-    name: Node memory available ratio
+    name: Memory available ratio (postgres node)
     unit: ratio
     promql: |
       node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
+  node_mem_pressure_ratio:
+    name: Share of time some tasks waited for memory (PSI some, postgres node)
+    unit: ratio
+    promql: |
+      rate(node_pressure_memory_waiting_seconds_total[{window}])
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
+  # network of the postgres node (catalog/kg/infra.yaml node_network_degraded)
+  node_tcp_retrans_ratio:
+    name: TCP segments retransmitted / sent (postgres node)
+    unit: ratio
+    promql: |
+      rate(node_netstat_Tcp_RetransSegs[{window}]) / clamp_min(rate(node_netstat_Tcp_OutSegs[{window}]), 1)
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
+  node_net_errors_rate:
+    name: Interface errors + drops per second on the VM NICs (eth*/en*/bond*), not pod or tunnel devices (postgres node)
+    unit: per_second
+    promql: |
+      sum by (instance, device) (
+        rate(node_network_receive_errs_total{device=~"(eth|en|bond|vmbr).*"}[{window}]) + rate(node_network_transmit_errs_total{device=~"(eth|en|bond|vmbr).*"}[{window}])
+        + rate(node_network_receive_drop_total{device=~"(eth|en|bond|vmbr).*"}[{window}]) + rate(node_network_transmit_drop_total{device=~"(eth|en|bond|vmbr).*"}[{window}]))
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))
+  node_conntrack_usage_ratio:
+    name: Kernel conntrack table entries / limit (postgres node)
+    unit: ratio
+    promql: |
+      node_nf_conntrack_entries / node_nf_conntrack_entries_limit
+      * on(instance) group_left(node)
+      max by (instance, node) (label_replace(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}, "instance", "$1:9100", "host_ip", "(.+)"))

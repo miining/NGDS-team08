@@ -9,7 +9,23 @@ probes:
   - {id: node_fs_inodes, layer: node, title: Data filesystem free inodes, metric: node_fs_inodes_free_ratio,
      threshold: {op: "<", warn: 0.2, anomaly: 0.05}, enters_node: node_fs_inodes_low}
 
+  # node, seen from inside the VM: symptoms of the Proxmox host below (catalog/kg/infra.yaml)
+  - {id: node_cpu_steal, layer: node, title: CPU steal on the postgres node, metric: node_cpu_steal_ratio,
+     threshold: {op: ">", warn: 0.05, anomaly: 0.2}, enters_node: node_cpu_steal}
+  - {id: node_disk_latency, layer: node, title: Disk write latency on the postgres node, metric: node_disk_write_latency_seconds,
+     threshold: {op: ">", warn: 0.02, anomaly: 0.1}, enters_node: node_io_latency}
+  - {id: node_memory, layer: node, title: Memory available on the postgres node, metric: node_mem_avail_ratio,
+     threshold: {op: "<", warn: 0.15, anomaly: 0.05}, enters_node: node_memory_pressure}
+  - {id: node_tcp_retrans, layer: node, title: TCP retransmissions on the postgres node, metric: node_tcp_retrans_ratio,
+     threshold: {op: ">", warn: 0.01, anomaly: 0.05}, enters_node: node_network_degraded}
+  - {id: node_conntrack, layer: node, title: Conntrack table usage on the postgres node, metric: node_conntrack_usage_ratio,
+     threshold: {op: ">", warn: 0.75, anomaly: 0.9}, enters_node: node_conntrack_full}
+
   # kubernetes
+  - {id: k8s_node_not_ready, layer: kubernetes, title: Postgres node NotReady/Unknown, metric: node_not_ready,
+     threshold: {op: ">", warn: 0.5, anomaly: 0.5}, enters_node: node_not_ready}
+  - {id: k8s_pending, layer: kubernetes, title: Postgres pod Pending, metric: pod_pending,
+     threshold: {op: ">", warn: 0.5, anomaly: 0.5}, enters_node: k8s_pod_stuck_pending}
   - {id: k8s_restarts, layer: kubernetes, title: Postgres container restarts, metric: pod_restarts,
      threshold: {op: ">", warn: 0.1, anomaly: 0.9}, enters_node: k8s_pod_restart}
   - {id: k8s_oomkilled, layer: kubernetes, title: Last termination OOMKilled, metric: pod_last_terminated_oom,
@@ -42,3 +58,16 @@ probes:
      threshold: {op: ">", warn: 0.5, anomaly: 2}, enters_node: app_write_errors}
   - {id: app_log_lock_wait, layer: application, title: Lock wait log lines, log: pg_lock_wait,
      threshold: {op: ">", warn: 0.5, anomaly: 5}, enters_node: app_lock_contention}
+  # postgres internals (PostgreSQL 16 docs: connections, locking, WAL, temp files, vacuum)
+  - {id: app_conn_slots, layer: application, title: Connection slots in use, metric: pg_conn_usage_ratio,
+     threshold: {op: ">", warn: 0.8, anomaly: 0.95}, enters_node: app_conn_exhausted}
+  - {id: app_ddl_waiting, layer: application, title: ACCESS EXCLUSIVE lock waiting (DDL), metric: pg_access_exclusive_waiting,
+     threshold: {op: ">", warn: 0.5, anomaly: 0.5}, enters_node: app_ddl_lock_queue}
+  - {id: app_wal_growth, layer: application, title: pg_wal size vs max_wal_size, metric: pg_wal_over_max_ratio,
+     threshold: {op: ">", warn: 1.5, anomaly: 3}, enters_node: app_wal_retained}
+  - {id: app_temp_files, layer: application, title: Temporary file bytes per second, metric: pg_temp_bytes_rate,
+     threshold: {op: ">", warn: 1000000, anomaly: 10000000}, enters_node: app_temp_spill}
+  - {id: app_dead_tuples, layer: application, title: Dead row ratio, metric: pg_dead_tuple_ratio,
+     threshold: {op: ">", warn: 0.2, anomaly: 0.5}, enters_node: app_table_bloat}
+  - {id: app_xid_age, layer: application, title: Transaction ID age (wraparound), metric: pg_xid_age,
+     threshold: {op: ">", warn: 200000000, anomaly: 1200000000}, enters_node: app_xid_wraparound_risk}

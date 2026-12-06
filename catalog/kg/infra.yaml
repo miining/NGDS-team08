@@ -1,0 +1,321 @@
+# Infrastructure knowledge below the Kubernetes node: the k8s nodes are Proxmox VMs (k8s-cp, k8s-w1, k8s-w2)
+# on a two-host Proxmox VE cluster of mini PCs, with PVCs on ZFS through the Proxmox CSI plugin.
+# Same format as ontology.yaml; scripts/seed_kg.py loads every catalog/kg/*.yaml.
+#
+# Layers: node (the VM, seen from inside by node-exporter) -> hypervisor (Proxmox host, ZFS pool) -> hardware.
+# The VM sees only symptoms of host problems (CPU steal, disk latency, IO/memory pressure, a node that vanishes).
+# hypervisor/hardware nodes have no metrics yet: nothing scrapes the Proxmox hosts. They are confirmed on the
+# host itself; each one's `action` says how. Report them as the likely root cause with the VM-side evidence.
+
+nodes:
+  # ───────────── CPU: the hypervisor takes CPU away from the VM ─────────────
+  - id: node_cpu_steal
+    title: VM CPU time stolen by the hypervisor
+    layer: node
+    entry: true
+    symptoms: [steal, cpu steal, noisy neighbour, vm slow, hypervisor]
+    gate: {metric: node_cpu_steal_ratio, op: ">", warn: 0.05, anomaly: 0.2}
+    metrics: [node_cpu_steal_ratio, node_cpu_pressure_ratio, node_cpu_busy_ratio]
+    note: >
+      Steal is time a vCPU was runnable but the Proxmox host ran something else. Inside the VM this looks
+      like plain slowness: postgres backends are on CPU (no wait event), CFS throttling is zero, yet queries
+      take longer. Steal above a few percent means the host CPU is contended.
+    action: Find what else runs on the same Proxmox host at the time.
+    branches:
+      - to: hv_cpu_contention
+        when: steal ratio elevated on the postgres node
+
+  - id: hv_cpu_contention
+    title: Proxmox host CPU oversubscribed (noisy neighbour)
+    layer: hypervisor
+    terminal: true
+    symptoms: [overcommit, vcpu, noisy neighbour, ci build]
+    note: >
+      ROOT CAUSE (hypervisor layer): the vCPUs of all VMs and LXCs on the host add up to more than its
+      physical cores, and a neighbour is busy. Likely neighbours here: the GitHub Actions runner LXC 112
+      during CI image builds, or another k8s node VM on the same host.
+    action: >
+      On the Proxmox host: `pvesh get /cluster/resources --type vm` (which guests share the host) and
+      `top` / the host CPU graph. Fix with cpulimit/cpuunits on the noisy guest, fewer vCPUs, or moving the VM.
+
+  - id: hw_cpu_thermal
+    title: Host CPU running slower (thermal or power throttling)
+    layer: hardware
+    terminal: true
+    symptoms: [thermal, temperature, overheating, cpu frequency, throttling]
+    note: >
+      ROOT CAUSE (hardware layer): mini PCs lower the CPU clock when hot or power-limited. Every guest on
+      the host slows down together, with no steal and no CFS throttling, so VM metrics look normal except
+      that queries take longer. Not observable from the cluster yet.
+    action: >
+      On the Proxmox host: `sensors`, `cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq`,
+      `dmesg | grep -i -e thermal -e throttl`. Clean fans, improve airflow, check the power profile.
+
+  # ───────────── Disk: the VM's block device is slow ─────────────
+  - id: node_io_latency
+    title: VM disk I/O slow
+    layer: node
+    entry: true
+    symptoms: [disk latency, io latency, slow disk, fsync slow, io pressure]
+    gate: {metric: node_disk_write_latency_seconds, op: ">", warn: 0.02, anomaly: 0.1}
+    metrics: [node_disk_write_latency_seconds, node_io_pressure_ratio]
+    note: >
+      The VM's virtual disk is a zvol on the host's ZFS pool. When the filesystem still has free space but
+      each write takes tens of milliseconds and IO pressure (PSI) rises, the delay comes from below the VM:
+      the pool is busy with other work, or a physical disk is failing.
+    action: Check host storage activity and disk health.
+    branches:
+      - to: hv_storage_contention
+        when: write latency / IO pressure high, at a scheduled time or while other guests are busy
+      - to: hw_disk_failing
+        when: latency spikes irregularly, or postgres logs I/O errors (pg_io_error)
+
+  - id: hv_storage_contention
+    title: Proxmox ZFS pool busy (scrub, backup, replication, neighbours)
+    layer: hypervisor
+    terminal: true
+    symptoms: [scrub, backup, vzdump, replication, zfs slow]
+    note: >
+      ROOT CAUSE (hypervisor layer): other work on the same pool. ZFS scrub (Debian cron: second Sunday of
+      the month), vzdump backups and storage replication follow their schedules; a pool above ~80% full
+      writes slower; sync writes (postgres WAL fsync) are slow on consumer SSDs without power-loss protection.
+    action: >
+      On the Proxmox host: `zpool status` (scrub/resilver in progress), `zpool iostat -v 5`, `zpool list`
+      (capacity, fragmentation), the backup/replication schedule (Datacenter > Backup). Move jobs off peak.
+
+  - id: hw_disk_failing
+    title: Physical disk degrading
+    layer: hardware
+    terminal: true
+    symptoms: [smart, degraded, checksum, disk failure, i/o error]
+    note: >
+      ROOT CAUSE (hardware layer): an SSD/NVMe with media errors retries and stalls; ZFS shows checksum
+      errors or a DEGRADED pool. Guests see latency spikes and, at worst, I/O errors.
+    action: >
+      On the Proxmox host: `zpool status -x`, `smartctl -a /dev/<disk>` (media errors, wear, temperature).
+      Replace the disk; restore from backup if the pool has no redundancy.
+
+  - id: hv_zpool_full
+    title: Proxmox ZFS pool full under thin-provisioned VM disks
+    layer: hypervisor
+    terminal: true
+    symptoms: [pool full, thin provisioning, io-error, vm paused, snapshot]
+    note: >
+      ROOT CAUSE (hypervisor layer): VM disks are thin, so the guest filesystem can show free space while
+      the pool underneath is full (other VM disks, snapshots, backups). Writes then fail with ENOSPC or EIO,
+      and QEMU may pause the VM (status io-error), which makes the k8s node NotReady.
+    action: >
+      On the Proxmox host: `zpool list`, `zfs list -o space`, `zfs list -t snapshot`, `qm status <vmid> --verbose`.
+      Free space (old snapshots/backups), then resume the VM; reserve space or stop overcommitting thin disks.
+
+  # ───────────── Memory ─────────────
+  - id: node_memory_pressure
+    title: VM running out of memory
+    layer: node
+    entry: true
+    symptoms: [memory pressure, low memory, swap, eviction, memorypressure]
+    gate: {metric: node_mem_avail_ratio, op: "<", warn: 0.15, anomaly: 0.05}
+    metrics: [node_mem_avail_ratio, node_mem_pressure_ratio, node_memory_pressure]
+    note: >
+      Unlike a container OOM (k8s_oomkilled, the container limit), this is the whole VM short of memory:
+      the kubelet reports MemoryPressure and evicts pods, or the kernel OOM killer picks a process. Either
+      the pods on the VM use more than it has, or the Proxmox host took memory back from the VM.
+    action: Compare what the pods use with the VM's memory, then check the host.
+    branches:
+      - to: node_memory_workload
+        when: pods on this node together use most of its memory (requests far below actual use)
+      - to: hv_host_memory
+        when: the VM has less memory than configured (balloon) or pressure rises without a guest-side consumer
+
+  - id: node_memory_workload
+    title: Pods on the VM use more memory than it has
+    layer: node
+    terminal: true
+    symptoms: [overcommitted node, memory requests]
+    note: >
+      ROOT CAUSE (node layer): memory requests are lower than real use, so the scheduler packed more pods
+      onto the VM than its memory can hold.
+    action: Raise memory requests to real use (and set limits), or give the VM more memory.
+
+  - id: hv_host_memory
+    title: Proxmox host memory overcommitted (ballooning, ZFS ARC)
+    layer: hypervisor
+    terminal: true
+    symptoms: [balloon, ballooning, arc, host memory, ksm]
+    note: >
+      ROOT CAUSE (hypervisor layer): when the host runs short, the balloon driver reclaims memory from
+      guests, and the ZFS ARC competes with VMs (older installs let it grow to half of host RAM). If the
+      host itself runs out, its OOM killer can kill a VM's whole QEMU process.
+    action: >
+      On the Proxmox host: `free -h`, `arc_summary` (or /proc/spl/kstat/zfs/arcstats), each VM's balloon
+      setting. Cap the ARC (zfs_arc_max), lower overcommit, or disable ballooning for the k8s VMs.
+
+  # ───────────── The VM disappears ─────────────
+  - id: node_not_ready
+    title: Kubernetes node hosting postgres went NotReady
+    layer: kubernetes
+    entry: true
+    symptoms: [node notready, node unknown, node down, kubelet stopped posting]
+    gate: {metric: node_not_ready, op: ">", warn: 0.5, anomaly: 0.5}
+    metrics: [node_not_ready, pod_not_ready]
+    note: >
+      The kubelet stopped reporting (status Unknown) or reported NotReady. Pods on the node stop answering
+      and are evicted after the toleration (about 5 minutes). When the whole VM goes silent, the cause is
+      usually on the Proxmox host.
+    action: Check whether the VM is still running on Proxmox.
+    branches:
+      - to: hv_vm_down
+        when: node status Unknown (no heartbeats at all) rather than a kubelet-reported failure
+
+  - id: hv_vm_down
+    title: VM paused or stopped on the Proxmox host
+    layer: hypervisor
+    symptoms: [vm stopped, vm paused, io-error, qemu killed]
+    note: The VM is not running normally. Its Proxmox status and the host logs tell why.
+    action: >
+      On the Proxmox host: `qm status <vmid> --verbose`, the task log, `journalctl -k | grep -i -e oom -e kvm`.
+    branches:
+      - to: hv_zpool_full
+        when: VM status is io-error (paused on a write error)
+      - to: hv_host_memory
+        when: host kernel log shows the OOM killer ending the VM's QEMU process
+      - to: hw_host_failure
+        when: every guest on that host went down at the same time
+
+  - id: hw_host_failure
+    title: Proxmox host down or rebooted
+    layer: hardware
+    terminal: true
+    symptoms: [host down, power loss, reboot, hardware fault]
+    note: >
+      ROOT CAUSE (hardware layer): the physical host lost power, crashed or rebooted (overheating, power
+      supply, kernel panic). Every VM and LXC on it disappears at once; with two hosts, the k8s nodes on the
+      other host keep running.
+    action: >
+      On the Proxmox host: `uptime`, `last -x | head`, `journalctl -b -1 -e` (previous boot). Check power and
+      cooling; consider HA for the VMs.
+
+  # ───────────── Network: clients lose the server without a crash ─────────────
+  - id: node_network_degraded
+    title: Packets lost or retransmitted on the postgres node
+    layer: node
+    entry: true
+    symptoms: [packet loss, retransmit, network, timeout, connection reset, intermittent disconnect]
+    gate: {metric: node_tcp_retrans_ratio, op: ">", warn: 0.01, anomaly: 0.05}
+    metrics: [node_tcp_retrans_ratio, node_net_errors_rate, node_conntrack_usage_ratio]
+    note: >
+      Clients time out or are disconnected while postgres itself is healthy (no crash lines, no restart).
+      A few percent of TCP retransmissions means packets are being lost between the client and the VM.
+      Interface errors/drops, a full conntrack table and the MTU of the path show where.
+    action: Check conntrack usage, then interface errors, then MTU along the path.
+    branches:
+      - to: node_conntrack_full
+        when: conntrack usage near its limit (new connections dropped)
+      - to: node_network_mtu
+        when: small requests work but large results or TLS handshakes hang; retransmits without interface errors
+      - to: hv_network_link
+        when: retransmits or interface drops on every VM of the same Proxmox host, often during backups or migrations
+      - to: hw_nic_failing
+        when: interface errors keep rising and the host NIC shows link errors or flapping
+
+  - id: node_conntrack_full
+    title: Conntrack table full on the node
+    layer: node
+    terminal: true
+    symptoms: [conntrack, nf_conntrack, table full, dropping packet]
+    gate: {metric: node_conntrack_usage_ratio, op: ">", warn: 0.75, anomaly: 0.9}
+    metrics: [node_conntrack_usage_ratio]
+    note: >
+      ROOT CAUSE (node layer): the kernel tracks every connection; when nf_conntrack_max is reached it drops
+      new packets ("nf_conntrack: table full, dropping packet" in the VM's kernel log). Usually connection
+      churn: clients opening a new connection per request. With Cilium's kube-proxy replacement, service
+      traffic is tracked in Cilium's own BPF tables instead, so also check `cilium status` (map pressure).
+    action: Raise net.netfilter.nf_conntrack_max on the node; reuse connections (pooling) in the clients.
+
+  - id: node_network_mtu
+    title: MTU mismatch on the pod network path
+    layer: node
+    terminal: true
+    symptoms: [mtu, fragmentation, large packets hang, tls hang, vxlan]
+    note: >
+      ROOT CAUSE (node layer): Cilium's tunnel (VXLAN/Geneve) adds about 50 bytes per packet. If the pod MTU
+      is not that much smaller than the MTU of the VM NIC, the Proxmox bridge (vmbr) and the physical
+      network, full-size packets are dropped; small queries work while large result sets or TLS hang.
+    action: >
+      `ping -M do -s <mtu-28> <other node IP>` between nodes; compare `ip link` MTU in the pod, the VM and
+      on the Proxmox bridge; set Cilium's MTU (or the bridge MTU) so they agree.
+
+  - id: hv_network_link
+    title: Proxmox host network saturated or misconfigured
+    layer: hypervisor
+    terminal: true
+    symptoms: [bandwidth, saturation, backup traffic, migration, bridge]
+    note: >
+      ROOT CAUSE (hypervisor layer): every VM NIC is a virtio port on the host's Linux bridge (vmbr0) over
+      one physical NIC. Backups (vzdump to a NAS), live migrations or replication on the same link fill it,
+      and all VMs of that host see drops and retransmits at the same time.
+    action: >
+      On the Proxmox host: `ip -s link show <nic>`, the network graph, running tasks (backup, migration);
+      put bulk traffic on a separate link/VLAN or limit its bandwidth (bwlimit).
+
+  - id: hw_nic_failing
+    title: Physical NIC, cable or switch port failing
+    layer: hardware
+    terminal: true
+    symptoms: [link down, link flapping, cable, nic errors, 100mbps]
+    note: >
+      ROOT CAUSE (hardware layer): CRC errors, link flaps or a link renegotiated down to 100 Mb/s on the
+      host's physical NIC. VMs only see the drops and retransmits.
+    action: >
+      On the Proxmox host: `ethtool <nic>` (speed, link), `ethtool -S <nic>` (errors), `dmesg | grep -i link`.
+      Reseat or replace the cable, try another switch port.
+
+  # ───────────── Storage attach (Proxmox CSI): the pod cannot get its volume ─────────────
+  - id: k8s_pod_stuck_pending
+    title: Postgres pod stuck Pending / ContainerCreating
+    layer: kubernetes
+    entry: true
+    symptoms: [pending, containercreating, failedattachvolume, failedmount, volume node affinity conflict, unschedulable]
+    gate: {metric: pod_pending, op: ">", warn: 0.5, anomaly: 0.5}
+    metrics: [pod_pending, pod_waiting_reason, pod_not_ready]
+    note: >
+      After a restart or reschedule the new postgres pod waits for its PVC: either the scheduler cannot
+      place it where the volume can be attached, or the CSI driver cannot attach or mount the disk. The pod
+      events (not in Prometheus) say which.
+    action: >
+      `kubectl -n ngds describe pod postgres-0` (Events: FailedScheduling / FailedAttachVolume / FailedMount),
+      `kubectl get volumeattachment`.
+    branches:
+      - to: k8s_volume_zone_conflict
+        when: Pending with FailedScheduling "volume node affinity conflict"
+      - to: hv_csi_attach_failed
+        when: ContainerCreating with FailedAttachVolume or FailedMount
+      - to: node_not_ready
+        when: the k8s node in the volume's zone is NotReady, so the pod has nowhere to go
+
+  - id: k8s_volume_zone_conflict
+    title: Volume pinned to one Proxmox host, no node there can run the pod
+    layer: kubernetes
+    terminal: true
+    symptoms: [volume node affinity conflict, zone, topology, local storage]
+    note: >
+      ROOT CAUSE (kubernetes layer, storage design): a Proxmox CSI volume lives on one host's storage, so
+      the PV's node affinity (topology zone = Proxmox host) only allows k8s nodes on that host. If they are
+      down, cordoned or full, postgres cannot start anywhere else: local storage has no failover.
+    action: >
+      Bring back or uncordon a k8s node on that Proxmox host, or free resources there. For failover, use
+      shared/replicated storage or a postgres replica on the other host.
+
+  - id: hv_csi_attach_failed
+    title: Proxmox CSI cannot attach the disk to the VM
+    layer: hypervisor
+    terminal: true
+    symptoms: [failedattachvolume, attach, hotplug, vm locked, proxmox api]
+    note: >
+      ROOT CAUSE (hypervisor layer): the CSI controller hot-plugs the volume into the VM through the Proxmox
+      API. It fails when the API is unreachable or its token is no longer valid, when the VM is locked (a
+      backup is running: "lock: backup"), when the disk is still attached to the old VM after a crash, or
+      when the VM has no free SCSI slot.
+    action: >
+      Logs of the Proxmox CSI controller pod; on the Proxmox host `qm config <vmid>` (lock, scsiN disks) and
+      the task log. Wait for or end the backup (`qm unlock` only if no task runs), detach the stale disk.

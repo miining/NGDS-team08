@@ -46,7 +46,7 @@ gn=grp("ns ngds  ·  Pod Security restricted\n팀원: 배포·exec·부하 파�
 mcp=logo("MCP 서버 (Deployment)\nFastMCP :8000/mcp\ntool 9개",810,500,"python","3776AB")
 pg=logo("PostgreSQL 16\n(StatefulSet, uid 999)\n장애 주입 대상",1060,500,"postgresql","4169E1")
 pgx=logo("postgres_exporter\n사이드카 :9187",1310,500,"prometheus","879196")
-neo=logo("Neo4j (StatefulSet)\nKG: 증상 → 원인\nemptyDir, make seed",810,780,"neo4j","4581C3")
+neo=logo("Neo4j (StatefulSet)\nKG: 증상 → 원인\nemptyDir, kg-seeder 사이드카",810,780,"neo4j","4581C3")
 pvc=aws("PVC 1Gi (postgres 데이터)\nCSI가 VM 디스크로 붙임",1060,780,"elastic_block_store",GRN)
 load=logo("부하 파드 (pgbench)\nmake fault-*",1310,780,"gnubash","4EAA25")
 

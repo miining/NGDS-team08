@@ -1,8 +1,10 @@
-# Causal diagnostic knowledge graph — single source of truth, loaded into Neo4j by
-# scripts/seed_kg.py. Edges (branches) point symptom -> cause.
+# Causal diagnostic knowledge graph — single source of truth (with infra.yaml for the Proxmox/hardware
+# layers below the k8s node), loaded into Neo4j by scripts/seed_kg.py. Edges (branches) point symptom -> cause.
 # gate: {metric|log: <catalog id>, op, warn, anomaly}  — the condition that makes this node "true".
 # entry: true = symptom entry point (health probes / metrics enter here).
 # terminal: true = root cause (no further descent).
+# sqlstates: SQLSTATE codes (catalog/pg/errcodes.txt) that point at this node; wait_events: "Type:Name" from
+# pg_stat_activity (PG16 wait event tables); refs: PostgreSQL 16 documentation the node is based on.
 
 nodes:
   # ───────────── Chain 1: OOMKilled ─────────────
@@ -14,16 +16,29 @@ nodes:
     symptoms: [connection error, server closed the connection, terminating connection, crash, pg down, unavailable]
     gate: {log: pg_server_crash, op: ">", warn: 0.5, anomaly: 0.5}
     metrics: [pg_up]
-    logs: [pg_server_crash, pg_conn_terminated, pg_client_conn_lost]
+    logs: [pg_server_crash, pg_conn_terminated, pg_client_conn_lost, pg_sqlstate_errors]
+    sqlstates: ["57P01", "57P02", "57P03"]
+    refs: ["https://www.postgresql.org/docs/16/kernel-resources.html#LINUX-MEMORY-OVERCOMMIT"]
     note: >
-      Connection loss is a symptom. Postgres either crashed in place (backend killed,
-      crash recovery) or its container was restarted by the kubelet. Check restarts first.
+      Connection loss is a symptom. Postgres either crashed in place or its container was restarted
+      by the kubelet. When one backend dies from a signal (e.g. the OOM killer's SIGKILL), the postmaster
+      ends every other session ("terminating connection because of crash of another server process", 57P02)
+      and runs crash recovery; until it finishes clients get 57P03 ("the database system is in recovery
+      mode"). 57P01 means a session was terminated on purpose (shutdown or pg_terminate_backend).
     action: Do not tune connection pools until the lower-layer cause is known.
     branches:
       - to: k8s_pod_restart
         when: postgres container restarts increased in window (pod_restarts > 0)
       - to: app_write_errors
         when: crash lines are preceded by 'No space left on device' / PANIC on write
+      - to: node_not_ready
+        when: no crash lines; the node running postgres went NotReady/Unknown (node_not_ready = 1)
+      - to: ctr_mem_near_limit
+        when: "a backend 'was terminated by signal 9: Killed' and crash recovery followed, but the container did not restart (only one process was OOM-killed)"
+      - to: app_conn_exhausted
+        when: clients are refused with 'too many clients already' (53300) rather than disconnected
+      - to: node_network_degraded
+        when: no crash and no restart; clients time out or are reset while postgres stays up (TCP retransmits rising)
 
   - id: k8s_pod_restart
     title: Postgres container restarted / not ready
@@ -46,6 +61,12 @@ nodes:
         when: pod was evicted / node reports DiskPressure
       - to: ctr_cpu_throttling
         when: pod NotReady without restarts — readiness probe (pg_isready) times out because the container is CPU-starved
+      - to: node_not_ready
+        when: pod was terminated or recreated because its node went NotReady/Unknown
+      - to: node_memory_pressure
+        when: pod was evicted while the node reported MemoryPressure
+      - to: k8s_pod_stuck_pending
+        when: the new postgres pod is not running yet (Pending / ContainerCreating)
 
   - id: k8s_oomkilled
     title: Container was OOMKilled
@@ -57,7 +78,9 @@ nodes:
     logs: [pg_server_crash]
     note: >
       The kernel cgroup OOM killer terminated the container (exit 137). This is enforced
-      by the container memory limit, so the cause lives in the container layer.
+      by the container memory limit, so the cause lives in the container layer. On cgroup v2,
+      Kubernetes 1.28+ kills the whole container; otherwise only the largest process (often one
+      backend) dies and postgres recovers by itself without a container restart (see app_conn_errors).
     action: Compare memory working set against the container limit.
     branches:
       - to: ctr_mem_near_limit
@@ -70,12 +93,20 @@ nodes:
     terminal: true
     symptoms: [memory limit, memory pressure, working set]
     gate: {metric: ctr_mem_limit_ratio_peak, op: ">", warn: 0.8, anomaly: 0.9}
-    metrics: [ctr_mem_limit_ratio_peak, ctr_mem_limit_ratio, ctr_mem_working_set_bytes, ctr_mem_limit_bytes]
+    metrics: [ctr_mem_limit_ratio_peak, ctr_mem_limit_ratio, ctr_mem_working_set_bytes, ctr_mem_limit_bytes, pg_active_backends]
+    sqlstates: ["53200"]
+    refs:
+      - "https://www.postgresql.org/docs/16/runtime-config-resource.html#GUC-WORK-MEM"
+      - "https://www.postgresql.org/docs/16/runtime-config-resource.html#GUC-HASH-MEM-MULTIPLIER"
+      - "https://www.postgresql.org/docs/16/kernel-resources.html#LINUX-MEMORY-OVERCOMMIT"
     note: >
-      ROOT CAUSE (container layer): memory limit too small for the workload (shared_buffers +
-      work_mem x concurrent sorts/hashes). Fast allocation spikes can be shorter than the
-      scrape interval, so a peak below the gate together with k8s_oomkilled is still sufficient evidence.
-    action: Raise resources.limits.memory or lower work_mem / shared_buffers / max_connections.
+      ROOT CAUSE (container layer): memory limit too small for the workload. Postgres memory is not
+      bounded by one setting: shared_buffers once, plus per query work_mem for EACH sort/hash node
+      (hash nodes may use work_mem x hash_mem_multiplier, 2.0 by default), again in every parallel
+      worker, plus maintenance_work_mem for VACUUM/CREATE INDEX, times the active connections.
+      Fast allocation spikes can be shorter than the scrape interval, so a peak below the gate
+      together with k8s_oomkilled is still sufficient evidence.
+    action: Raise resources.limits.memory or lower work_mem / max_connections / parallel workers; set work_mem per query for big reports.
 
   # ───────────── Chain 2: CPU throttling ─────────────
   # active backends pile up -> query latency -> container CFS throttling
@@ -100,13 +131,16 @@ nodes:
     entry: true
     symptoms: [slow query, latency, timeout, duration]
     gate: {metric: pg_longest_query_seconds, op: ">", warn: 2, anomaly: 10}
-    metrics: [pg_longest_query_seconds, pg_backends_by_wait, pg_max_tx_duration]
+    metrics: [pg_longest_query_seconds, pg_backends_by_wait, pg_backends_by_wait_event, pg_max_tx_duration]
     logs: [pg_slow_query]
+    sqlstates: ["57014"]
+    refs: ["https://www.postgresql.org/docs/16/monitoring-stats.html#WAIT-EVENT-TABLE", "https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-STATEMENT-TIMEOUT"]
     note: >
       Differential diagnosis on what slow backends wait on:
       Lock -> lock contention (app layer); no wait event (CPU) -> CPU starvation (container
-      throttling); IO -> storage/WAL (node layer).
-    action: Look at pg_backends_by_wait and pick the matching branch.
+      throttling); IO -> storage/WAL (node layer). pg_backends_by_wait_event gives the event name;
+      get_diagnosis(wait_event=...) maps a name to its node. 57014 = statements cancelled by statement_timeout.
+    action: Look at pg_backends_by_wait / pg_backends_by_wait_event and pick the matching branch.
     branches:
       - to: app_lock_contention
         when: backends wait on Lock (pg_lock_wait_backends > 0, pg_blocked_backends > 0)
@@ -114,6 +148,10 @@ nodes:
         when: backends are on CPU (wait_event_type=CPU) and not blocked
       - to: app_io_wait
         when: backends wait on IO / WAL
+      - to: node_cpu_steal
+        when: backends are on CPU, CFS throttling is ~0, but the VM reports CPU steal (node_cpu_steal_ratio)
+      - to: hw_cpu_thermal
+        when: backends are on CPU with no CFS throttling, no steal and the node CPU not saturated, yet queries are slower than usual
 
   - id: ctr_cpu_throttling
     title: Container CPU throttled by CFS quota
@@ -137,10 +175,14 @@ nodes:
     entry: true
     symptoms: [could not write, no space left, disk full, PANIC, write error]
     gate: {log: pg_no_space, op: ">", warn: 0.5, anomaly: 2}
-    logs: [pg_no_space, pg_errors, pg_server_crash]
+    logs: [pg_no_space, pg_io_error, pg_errors, pg_server_crash]
+    sqlstates: ["53100", "58030"]
+    refs: ["https://www.postgresql.org/docs/16/disk-full.html"]
     note: >
-      'No space left on device' is returned both when bytes and when inodes run out.
-      A WAL write failure PANICs postgres and can restart the container.
+      'No space left on device' (53100) is returned both when bytes and when inodes run out.
+      If pg_wal cannot grow, postgres PANICs and shuts down (and the container restarts); if only
+      table files cannot grow, just those statements fail. If the filesystem inside the VM still
+      has room, the failure comes from the storage under the VM (58030 = I/O error).
     action: Check the data filesystem bytes and inodes on the node.
     branches:
       - to: node_fs_bytes_low
@@ -149,6 +191,14 @@ nodes:
         when: data filesystem free inode ratio low
       - to: k8s_disk_pressure
         when: kubelet reports DiskPressure on the node
+      - to: hv_zpool_full
+        when: writes fail (No space / Input/output error) while node_fs_avail_ratio and pvc_avail_ratio still show free space
+      - to: hw_disk_failing
+        when: Input/output errors (pg_io_error) with free space everywhere and irregular disk latency
+      - to: app_wal_retained
+        when: the filesystem filled up because pg_wal grew far beyond max_wal_size
+      - to: app_temp_spill
+        when: the filesystem filled up while temporary file bytes jumped (big sorts/hashes)
 
   - id: app_io_wait
     title: Backends waiting on IO / WAL
@@ -156,26 +206,39 @@ nodes:
     terminal: false
     symptoms: [io wait, wal, fsync]
     gate: {metric: pg_io_wait_backends, op: ">", warn: 1, anomaly: 3}
-    metrics: [pg_io_wait_backends, pg_backends_by_wait]
-    note: Write path is slow; check checkpoint behaviour and the underlying filesystem.
+    metrics: [pg_io_wait_backends, pg_backends_by_wait, pg_backends_by_wait_event]
+    wait_events: ["IO:DataFileRead", "IO:WALSync", "IO:WALWrite", "LWLock:WALWrite"]
+    refs: ["https://www.postgresql.org/docs/16/monitoring-stats.html#WAIT-EVENT-TABLE"]
+    note: >
+      Backends wait on storage. The event name narrows it: DataFileRead = reading table pages not in
+      shared_buffers, WALSync/WALWrite = commit waits on the WAL fsync, BufFileRead/BufFileWrite =
+      temporary files of large sorts/hashes.
     action: Follow checkpoint pressure and node filesystem.
     branches:
       - to: app_checkpoint_pressure
         when: checkpoint warnings or frequent checkpoints in logs
       - to: node_fs_bytes_low
         when: data filesystem available bytes ratio low
+      - to: node_io_latency
+        when: the filesystem has free space but VM disk write latency / IO pressure is high
+      - to: app_temp_spill
+        when: backends wait on IO:BufFileRead / IO:BufFileWrite (temporary files)
 
   - id: app_checkpoint_pressure
     title: WAL / checkpoint pressure
     layer: application
     symptoms: [checkpoint, checkpoints too frequent, wal]
     gate: {log: pg_checkpoint_warning, op: ">", warn: 0.5, anomaly: 3}
+    metrics: [pg_checkpoints_req, pg_wal_bytes]
     logs: [pg_checkpoint_warning, pg_checkpoint]
+    refs: ["https://www.postgresql.org/docs/16/wal-configuration.html"]
     note: >
       Checkpoints flush dirty buffers and recycle WAL; when the volume is nearly full they
-      stall or fail and writers wait.
-    action: Check node filesystem space; consider max_wal_size.
+      stall or fail and writers wait. Checkpoints that come too often are a configuration problem.
+    action: Check whether checkpoints are requested by WAL volume, then node filesystem space.
     branches:
+      - to: app_wal_size_too_small
+        when: checkpoints are requested by WAL volume (pg_checkpoints_req rising) and the disk has room
       - to: node_fs_bytes_low
         when: data filesystem available bytes ratio low
       - to: node_fs_inodes_low
@@ -204,7 +267,9 @@ nodes:
     symptoms: [disk full, filesystem, space]
     gate: {metric: node_fs_avail_ratio, op: "<", warn: 0.2, anomaly: 0.05}
     metrics: [node_fs_avail_ratio, node_fs_avail_bytes, pvc_avail_ratio]
-    note: ROOT CAUSE (node/storage layer). The filesystem backing PGDATA (node disk or PVC) has no free bytes.
+    note: >
+      ROOT CAUSE (node/storage layer). The filesystem backing PGDATA (node disk or PVC) has no free bytes.
+      If what grew is postgres' own pg_wal or temporary files, the cause is app_wal_retained or app_temp_spill.
     action: Free space / grow the volume; find non-postgres files filling it.
 
   - id: node_fs_inodes_low
@@ -228,8 +293,10 @@ nodes:
     entry: true
     symptoms: [lock, blocked, waiting for lock, still waiting]
     gate: {metric: pg_blocked_backends, op: ">", warn: 0.5, anomaly: 2}
-    metrics: [pg_blocked_backends, pg_lock_wait_backends, pg_locks_by_mode]
+    metrics: [pg_blocked_backends, pg_lock_wait_backends, pg_lock_waiting_by_mode]
     logs: [pg_lock_wait]
+    wait_events: ["Lock:transactionid", "Lock:tuple"]
+    refs: ["https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS"]
     note: >
       Backends are blocked by locks held by other backends — an application-layer cause;
       lower layers are healthy (no throttling, no IO wait).
@@ -239,15 +306,24 @@ nodes:
         when: a long open transaction holds the contended locks (pg_max_tx_duration high)
       - to: app_deadlocks
         when: deadlocks are being detected (pg_deadlocks_rate > 0, 'deadlock detected' logs)
+      - to: app_ddl_lock_queue
+        when: an ACCESS EXCLUSIVE request is waiting (pg_access_exclusive_waiting > 0) / backends wait on Lock:relation
 
   - id: app_long_tx_holder
     title: Long-running transaction holding locks
     layer: application
     terminal: true
-    symptoms: [long transaction, idle in transaction]
+    symptoms: [long transaction, idle in transaction, xmin, vacuum blocked]
     gate: {metric: pg_max_tx_duration, op: ">", warn: 30, anomaly: 120}
-    metrics: [pg_max_tx_duration, pg_blocked_backends]
-    note: ROOT CAUSE (application layer). One transaction keeps row locks for a long time; others queue behind it.
+    metrics: [pg_max_tx_duration, pg_blocked_backends, pg_idle_in_tx_backends, pg_oldest_xmin_age]
+    refs:
+      - "https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT"
+      - "https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY"
+    note: >
+      ROOT CAUSE (application layer). One transaction stays open for a long time (often 'idle in
+      transaction': the client began it and never committed). It keeps its row locks, so others queue
+      behind it, and its snapshot (xmin) stops VACUUM from removing dead rows in every table (bloat)
+      and from freezing (wraparound).
     action: Terminate/shorten the holder; set idle_in_transaction_session_timeout / lock_timeout.
 
   - id: app_deadlocks
@@ -259,5 +335,217 @@ nodes:
     gate: {metric: pg_deadlocks_rate, op: ">", warn: 0.5, anomaly: 2}
     metrics: [pg_deadlocks_rate]
     logs: [pg_deadlock]
+    sqlstates: ["40P01"]
+    refs: ["https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-DEADLOCKS"]
     note: ROOT CAUSE (application layer). Transactions lock the same rows in different orders.
     action: Enforce a consistent lock order in the application; keep transactions short.
+
+  # ───────────── Chain 5: Connection slots (runtime-config-connection) ─────────────
+  - id: app_conn_exhausted
+    title: Connection slots exhausted (max_connections)
+    layer: application
+    entry: true
+    symptoms: [too many clients, connection slots, max_connections, connection refused, cannot connect]
+    gate: {metric: pg_conn_usage_ratio, op: ">", warn: 0.8, anomaly: 0.95}
+    metrics: [pg_conn_usage_ratio, pg_idle_backends, pg_idle_in_tx_backends, pg_active_backends]
+    logs: [pg_too_many_clients]
+    sqlstates: ["53300"]
+    refs: ["https://www.postgresql.org/docs/16/runtime-config-connection.html#GUC-MAX-CONNECTIONS"]
+    note: >
+      Every client connection is a backend process and takes one of max_connections slots (50 in this
+      chart, a few of them reserved for superusers). When they run out, new clients get FATAL 53300
+      "sorry, too many clients already". The state of the sessions holding the slots tells why.
+    action: Compare pg_idle_backends, pg_idle_in_tx_backends and pg_active_backends.
+    branches:
+      - to: app_idle_in_tx_sessions
+        when: many sessions are 'idle in transaction'
+      - to: app_conn_leak
+        when: most sessions are 'idle' (opened and kept, or leaked, by clients)
+      - to: app_query_latency
+        when: most sessions are 'active' — queries are slow, so connections pile up
+
+  - id: app_idle_in_tx_sessions
+    title: Sessions left idle in transaction
+    layer: application
+    terminal: true
+    symptoms: [idle in transaction, open transaction, forgotten commit]
+    gate: {metric: pg_idle_in_tx_backends, op: ">", warn: 1, anomaly: 5}
+    metrics: [pg_idle_in_tx_backends, pg_max_tx_duration]
+    sqlstates: ["25P03"]
+    refs: ["https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT"]
+    note: >
+      ROOT CAUSE (application layer): clients begin a transaction and then stop talking (waiting on
+      something else, or an error path without ROLLBACK). Each one holds a connection slot, its locks,
+      and a snapshot that keeps VACUUM from cleaning up (see app_long_tx_holder).
+    action: Fix the client's transaction handling; set idle_in_transaction_session_timeout (sessions then end with 25P03).
+
+  - id: app_conn_leak
+    title: Clients keep too many idle connections
+    layer: application
+    terminal: true
+    symptoms: [connection leak, idle connections, no pooling, connection storm]
+    gate: {metric: pg_idle_backends, op: ">", warn: 30, anomaly: 45}
+    metrics: [pg_idle_backends, pg_conn_usage_ratio]
+    refs:
+      - "https://www.postgresql.org/docs/16/runtime-config-connection.html#GUC-MAX-CONNECTIONS"
+      - "https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-IDLE-SESSION-TIMEOUT"
+    note: >
+      ROOT CAUSE (application layer): connections opened per request and not closed, or pools sized
+      larger than the server allows across all client replicas. Each idle backend still costs a slot
+      and memory.
+    action: Put a pooler (PgBouncer) in front or shrink client pool sizes; idle_session_timeout closes forgotten sessions.
+
+  # ───────────── Chain 6: DDL in the lock queue (explicit-locking) ─────────────
+  - id: app_ddl_lock_queue
+    title: DDL waiting for ACCESS EXCLUSIVE blocks everyone behind it
+    layer: application
+    terminal: true
+    symptoms: [alter table, ddl, migration, access exclusive, vacuum full, reindex, truncate, lock queue]
+    gate: {metric: pg_access_exclusive_waiting, op: ">", warn: 0.5, anomaly: 0.5}
+    metrics: [pg_access_exclusive_waiting, pg_lock_waiting_by_mode, pg_longest_query_seconds, pg_blocked_backends]
+    logs: [pg_lock_wait_exclusive]
+    sqlstates: ["55P03"]
+    wait_events: ["Lock:relation"]
+    refs: ["https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-TABLES", "https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-LOCK-TIMEOUT"]
+    note: >
+      ROOT CAUSE (application layer). ALTER TABLE, DROP, TRUNCATE, VACUUM FULL and REINDEX (without
+      CONCURRENTLY) take ACCESS EXCLUSIVE, which conflicts even with a plain SELECT's ACCESS SHARE.
+      While the DDL waits for one long query, it sits first in the lock queue and every later query on
+      that table waits behind it: a short migration stalls the whole table. 55P03 = gave up on lock_timeout.
+      The exporter's pg_stat_user_tables query queues too: it gives up after its 1s lock_timeout (55P03 lines
+      in the log), so the dead-tuple metrics go missing while the rest keep coming.
+    action: Cancel the waiting DDL (or the long query it waits for); run DDL with SET lock_timeout and retry, prefer CONCURRENTLY variants.
+
+  # ───────────── Chain 7: WAL (wal-configuration) ─────────────
+  - id: app_wal_size_too_small
+    title: max_wal_size too small for the write rate
+    layer: application
+    terminal: true
+    symptoms: [checkpoints are occurring too frequently, max_wal_size, frequent checkpoints]
+    gate: {metric: pg_checkpoints_req, op: ">", warn: 0.5, anomaly: 3}
+    metrics: [pg_checkpoints_req, pg_wal_bytes, pg_xact_commit_rate]
+    logs: [pg_checkpoint_warning, pg_checkpoint]
+    refs:
+      - "https://www.postgresql.org/docs/16/wal-configuration.html"
+      - "https://www.postgresql.org/docs/16/runtime-config-wal.html#GUC-MAX-WAL-SIZE"
+      - "https://www.postgresql.org/docs/16/runtime-config-wal.html#GUC-CHECKPOINT-WARNING"
+    note: >
+      ROOT CAUSE (configuration). A checkpoint starts every checkpoint_timeout or as soon as max_wal_size
+      of WAL has been written, whichever comes first. Heavy writes with a small max_wal_size (128MB in
+      this chart, small on purpose for the 1Gi PVC) force checkpoints back to back; each one writes all
+      dirty buffers and makes the next writes log full pages, so writes slow down. Postgres logs
+      "checkpoints are occurring too frequently" when they come closer than checkpoint_warning (30s here).
+    action: Raise max_wal_size if the disk has room, or spread the write load.
+
+  - id: app_wal_retained
+    title: WAL piling up in pg_wal
+    layer: application
+    entry: true
+    terminal: true
+    symptoms: [pg_wal, wal growing, replication slot, archive_command, archiver]
+    gate: {metric: pg_wal_over_max_ratio, op: ">", warn: 1.5, anomaly: 3}
+    metrics: [pg_wal_over_max_ratio, pg_wal_bytes, pg_inactive_slots, pg_archive_failures]
+    refs:
+      - "https://www.postgresql.org/docs/16/wal-configuration.html"
+      - "https://www.postgresql.org/docs/16/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE"
+      - "https://www.postgresql.org/docs/16/continuous-archiving.html"
+      - "https://www.postgresql.org/docs/16/disk-full.html"
+    note: >
+      ROOT CAUSE (application layer). pg_wal normally stays near max_wal_size because old segments are
+      recycled after each checkpoint. It keeps growing while something still needs old WAL: a replication
+      slot whose consumer is gone (inactive slot), a failing archive_command (archiver failures rising),
+      or a large wal_keep_size. When pg_wal fills the volume, postgres PANICs.
+    action: Drop unused replication slots, fix archive_command; cap slot retention with max_slot_wal_keep_size.
+
+  # ───────────── Chain 8: Temporary files (runtime-config-resource) ─────────────
+  - id: app_temp_spill
+    title: Queries spilling large temporary files
+    layer: application
+    entry: true
+    terminal: true
+    symptoms: [temporary file, temp files, sort spill, hash spill, work_mem]
+    gate: {metric: pg_temp_bytes_rate, op: ">", warn: 1000000, anomaly: 10000000}
+    metrics: [pg_temp_bytes_rate]
+    logs: [pg_temp_file]
+    wait_events: ["IO:BufFileRead", "IO:BufFileWrite"]
+    refs:
+      - "https://www.postgresql.org/docs/16/runtime-config-resource.html#GUC-WORK-MEM"
+      - "https://www.postgresql.org/docs/16/runtime-config-resource.html#GUC-TEMP-FILE-LIMIT"
+      - "https://www.postgresql.org/docs/16/runtime-config-logging.html#GUC-LOG-TEMP-FILES"
+    note: >
+      ROOT CAUSE (application layer): sorts and hashes larger than work_mem write temporary files under
+      the data directory. Big ones make queries slow (IO:BufFile* waits) and can fill the volume; the
+      files disappear when the query ends, so the space comes back by itself.
+    action: Fix the query (index, LIMIT, fewer rows), raise work_mem for that query only, cap with temp_file_limit.
+
+  # ───────────── Chain 9: Vacuum and wraparound (routine-vacuuming) ─────────────
+  - id: app_table_bloat
+    title: Dead rows accumulating (vacuum not keeping up)
+    layer: application
+    entry: true
+    symptoms: [bloat, dead tuples, vacuum, table growing, autovacuum]
+    gate: {metric: pg_dead_tuple_ratio, op: ">", warn: 0.2, anomaly: 0.5}
+    metrics: [pg_dead_tuple_ratio, pg_autovacuum_runs, pg_oldest_xmin_age]
+    refs: ["https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-SPACE-RECOVERY", "https://www.postgresql.org/docs/16/routine-vacuuming.html#AUTOVACUUM"]
+    note: >
+      UPDATE and DELETE leave dead row versions; VACUUM can remove them only once no open snapshot can
+      still see them. Bloat makes tables and indexes bigger (more IO, slower scans) and fills the disk.
+    action: Find what holds back the oldest snapshot (xmin), then check autovacuum activity.
+    branches:
+      - to: app_long_tx_holder
+        when: a long-open transaction holds the oldest snapshot (pg_max_tx_duration and pg_oldest_xmin_age high)
+      - to: app_xmin_holder
+        when: no long transaction, but an inactive replication slot or a prepared transaction exists
+      - to: app_autovacuum_lagging
+        when: nothing holds xmin back, yet autovacuum runs rarely on the busy tables
+
+  - id: app_xid_wraparound_risk
+    title: Transaction ID age approaching wraparound
+    layer: application
+    entry: true
+    symptoms: [wraparound, xid, freeze, must be vacuumed within, not accepting commands]
+    gate: {metric: pg_xid_age, op: ">", warn: 200000000, anomaly: 1200000000}
+    metrics: [pg_xid_age, pg_oldest_xmin_age]
+    logs: [pg_wraparound]
+    sqlstates: ["54000"]
+    refs: ["https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND"]
+    note: >
+      Transaction IDs are 32-bit, so rows must be frozen by VACUUM before about 2 billion transactions
+      pass. Past autovacuum_freeze_max_age (200M) autovacuum runs aggressive anti-wraparound vacuums;
+      when 40M XIDs remain postgres warns "must be vacuumed within N transactions", and when 3M remain it
+      refuses new XIDs: "database is not accepting commands to avoid wraparound data loss" (54000).
+    action: Find what prevents freezing, then VACUUM (FREEZE) the oldest tables.
+    branches:
+      - to: app_long_tx_holder
+        when: a long-open transaction holds the oldest snapshot
+      - to: app_xmin_holder
+        when: an inactive replication slot or a prepared transaction holds the oldest xmin
+      - to: app_autovacuum_lagging
+        when: nothing holds xmin back; autovacuum cannot keep up (or is disabled)
+
+  - id: app_autovacuum_lagging
+    title: Autovacuum not keeping up
+    layer: application
+    terminal: true
+    symptoms: [autovacuum, vacuum slow, scale factor, cost limit]
+    metrics: [pg_autovacuum_runs, pg_dead_tuple_ratio]
+    refs: ["https://www.postgresql.org/docs/16/routine-vacuuming.html#AUTOVACUUM", "https://www.postgresql.org/docs/16/runtime-config-autovacuum.html"]
+    note: >
+      ROOT CAUSE (configuration). With the defaults autovacuum starts on a table only after 20% of its
+      rows are dead (autovacuum_vacuum_scale_factor), works throttled by its cost limit, and has 3
+      workers for all tables: large, busy tables fall behind.
+    action: Lower autovacuum_vacuum_scale_factor per busy table (ALTER TABLE ... SET), raise autovacuum_vacuum_cost_limit.
+
+  - id: app_xmin_holder
+    title: Replication slot or prepared transaction holding back xmin
+    layer: application
+    terminal: true
+    symptoms: [replication slot, prepared transaction, two-phase commit, xmin]
+    gate: {metric: pg_inactive_slots, op: ">", warn: 0.5, anomaly: 0.5}
+    metrics: [pg_inactive_slots, pg_prepared_xacts, pg_oldest_xmin_age]
+    refs: ["https://www.postgresql.org/docs/16/warm-standby.html#STREAMING-REPLICATION-SLOTS", "https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND"]
+    note: >
+      ROOT CAUSE (application layer): a replication slot whose consumer is gone keeps both WAL and the
+      xmin horizon; a PREPARE TRANSACTION that was never committed keeps its locks and snapshot even
+      across restarts. Neither shows up as a long query in pg_stat_activity.
+    action: SELECT * FROM pg_replication_slots / pg_prepared_xacts; drop the slot, COMMIT/ROLLBACK PREPARED.

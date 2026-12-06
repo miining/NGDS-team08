@@ -11,7 +11,7 @@ MCP_DEV_PORT ?= 8001
 
 export NS RELEASE CHART
 
-.PHONY: image deploy seed up pf mcp-dev fault-oom fault-cpu fault-disk fault-lock fault-clear status down cluster-init
+.PHONY: image deploy seed kg-check kg-reseed up pf mcp-dev fault-oom fault-cpu fault-disk fault-lock fault-clear status down cluster-init
 
 image:
 	docker build --platform linux/amd64 -t $(IMAGE) .
@@ -21,12 +21,19 @@ deploy:
 	helm upgrade --install $(RELEASE) $(CHART) -n $(NS) --reset-values \
 	  --set mcp.image=$(IMAGE) --wait --timeout 10m
 
+# KG는 neo4j 파드의 kg-seeder 사이드카가 넣는다. 여기선 적재 완료(neo4j 파드 Ready)를 기다리고 pgbench 테이블을 만든다
 seed:
-	@kubectl -n $(NS) port-forward svc/neo4j 7687:7687 >/dev/null 2>&1 & PF=$$!; \
-	  trap "kill $$PF" EXIT; \
-	  for i in $$(seq 1 30); do nc -z localhost 7687 2>/dev/null && break; sleep 1; done; \
-	  NEO4J_URI=bolt://localhost:7687 uv run python scripts/seed_kg.py
+	kubectl -n $(NS) rollout status sts/neo4j --timeout=5m
 	./scripts/faults/_common.sh ensure_pgbench
+
+# ontology 검증 (Neo4j 불필요, CI와 같은 검사)
+kg-check:
+	uv run python scripts/seed_kg.py --check
+
+# 배포 없이 KG를 다시 넣기: neo4j 파드를 새로 띄우면 kg-seeder가 다시 적재한다
+kg-reseed:
+	kubectl -n $(NS) rollout restart sts/neo4j
+	kubectl -n $(NS) rollout status sts/neo4j --timeout=5m
 
 up: deploy seed
 

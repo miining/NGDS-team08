@@ -25,6 +25,8 @@ spec:
     spec:
       # Service "neo4j" would inject NEO4J_PORT_* env vars, which neo4j parses as config
       enableServiceLinks: false
+      # k8s API를 쓰지 않는다
+      automountServiceAccountToken: false
       # 공식 이미지의 neo4j 유저(uid 7474)로 바로 실행
       {{- include "so.podSecurity" 7474 | nindent 6 }}
       containers:
@@ -45,7 +47,28 @@ spec:
           resources: {{- toYaml .Values.neo4j.resources | nindent 12 }}
           volumeMounts:
             - {name: data, mountPath: /data}
-      # KG is re-seeded by `make seed`; no persistence needed
+        # KG 적재 사이드카: neo4j가 뜨면 catalog/kg/ontology.yaml을 넣고(scripts/seed_kg.py) 그대로 대기한다.
+        # - mcp 이미지(커밋 태그)를 쓴다 → 배포마다 이 파드도 새로 떠서 바뀐 ontology가 들어간다.
+        # - seed가 끝나야 readiness가 통과한다 → 파드가 Service에 붙기 전이라 mcp가 빈 KG를 읽지 않는다.
+        # - 끝나도 종료하지 않는다(종료하면 restartPolicy Always로 다시 떠서 seed를 반복한다).
+        - name: kg-seeder
+          image: {{ .Values.mcp.image }}
+          # mcp 이미지의 유저(uid 10001)로 실행
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command: ["sh", "-c", "python scripts/seed_kg.py --wait && touch /tmp/seeded && exec sleep infinity"]
+          env:
+            - {name: NEO4J_URI, value: "bolt://localhost:7687"}
+            - {name: NEO4J_USER, value: neo4j}
+            - {name: NEO4J_PASSWORD, value: {{ .Values.neo4j.password | quote }}}
+          readinessProbe:
+            exec: {command: ["test", "-f", "/tmp/seeded"]}
+            periodSeconds: 5
+          resources: {{- toYaml .Values.neo4j.seederResources | nindent 12 }}
+      # KG는 kg-seeder가 파드가 뜰 때마다 다시 넣으므로 영속 볼륨이 필요 없다
       volumes:
         - name: data
           emptyDir: {}

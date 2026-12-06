@@ -11,7 +11,10 @@ queries:
     logql: '{namespace="{namespace}"} |~ "server closed the connection|connection to server .* failed|terminating connection"'
   pg_no_space:
     name: Postgres write failures (disk/inode)
-    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "No space left on device|could not write|could not extend|could not create"'
+    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "53100|No space left on device|could not write|could not extend|could not create"'
+  pg_io_error:
+    name: Postgres I/O errors (EIO from the block device, e.g. thin pool full or failing disk)
+    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "58030|XX001|Input/output error|I/O error"'
   pg_checkpoint:
     name: Postgres checkpoint log lines
     logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "checkpoint"'
@@ -30,3 +33,20 @@ queries:
   pg_errors:
     name: Postgres ERROR/FATAL/PANIC lines
     logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "ERROR|FATAL|PANIC"'
+  # log_line_prefix '%m [%p] %e ' puts the SQLSTATE before the level: "... [123] 53300 FATAL:  ..."
+  # (code and text both match, so these also find lines logged before the prefix was set)
+  pg_sqlstate_errors:
+    name: ERROR/FATAL/PANIC lines with their SQLSTATE (look a code up with get_diagnosis(sqlstate=...))
+    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ `\] [0-9A-Z]{5} +(ERROR|FATAL|PANIC):`'
+  pg_too_many_clients:
+    name: Connections refused, slots exhausted (53300)
+    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "53300|too many clients already|remaining connection slots are reserved"'
+  pg_lock_wait_exclusive:
+    name: DDL waiting for ACCESS EXCLUSIVE, and statements that gave up on lock_timeout (55P03) behind it
+    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "still waiting for AccessExclusiveLock|55P03"'
+  pg_temp_file:
+    name: Temporary files written by sorts/hashes (log_temp_files)
+    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |= "temporary file:"'
+  pg_wraparound:
+    name: Transaction ID wraparound warnings and refusals (54000)
+    logql: '{namespace="{namespace}",pod=~"{pod}",container="postgres"} |~ "must be vacuumed within|to avoid wraparound data loss"'

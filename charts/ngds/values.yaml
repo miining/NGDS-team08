@@ -26,6 +26,10 @@ neo4j:
   resources:
     requests: {cpu: 100m, memory: 512Mi}
     limits: {cpu: "1", memory: 1Gi}
+  # kg-seeder 사이드카 (mcp 이미지로 seed_kg.py 실행 후 대기)
+  seederResources:
+    requests: {cpu: 10m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 256Mi}
 
 mcp:
   image: ghcr.io/sh1220/ngds-team08-mcp:latest   # CI(deploy.yml)/Makefile이 커밋 태그로 덮어쓴다

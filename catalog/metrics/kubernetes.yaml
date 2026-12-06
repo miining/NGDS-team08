@@ -37,3 +37,26 @@ metrics:
     promql: |
       kubelet_volume_stats_inodes_free{namespace="{namespace}",persistentvolumeclaim=~"data-{pod}"}
       / kubelet_volume_stats_inodes{namespace="{namespace}",persistentvolumeclaim=~"data-{pod}"}
+  node_not_ready:
+    name: Node that hosted postgres in the window went NotReady/Unknown (1 = yes)
+    unit: bool
+    # max_over_time: postgres may already be rescheduled to another node when this is queried
+    promql: |
+      max by (node) (max_over_time(kube_node_status_condition{condition="Ready",status=~"false|unknown"}[{window}]))
+      * on(node) group_left()
+      max by (node) (max_over_time(kube_pod_info{namespace="{namespace}",pod=~"{pod}"}[{window}]))
+  node_memory_pressure:
+    name: Node MemoryPressure condition (1 = true)
+    unit: bool
+    promql: |
+      max by (node) (kube_node_status_condition{condition="MemoryPressure",status="true"})
+  pod_pending:
+    name: Postgres pod in phase Pending (1 = yes)
+    unit: bool
+    promql: |
+      max by (pod) (kube_pod_status_phase{namespace="{namespace}",pod=~"{pod}",phase="Pending"})
+  pod_waiting_reason:
+    name: Postgres containers waiting, by reason (ContainerCreating, CrashLoopBackOff, ...)
+    unit: bool
+    promql: |
+      max by (pod, container, reason) (kube_pod_container_status_waiting_reason{namespace="{namespace}",pod=~"{pod}"}) > 0

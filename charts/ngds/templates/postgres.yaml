@@ -1,37 +1,63 @@
+{{- /* ConfigMap 내용. 아래 checksum/config에도 들어가서, 바뀌면 postgres 파드가 다시 떠 새 설정·쿼리가 적용된다 */}}
+{{- define "so.postgresConfigData" -}}
+postgresql.conf: |
+  listen_addresses = '*'
+  shared_buffers = 32MB
+  max_connections = 50
+  # keep WAL small so the small PVC is not filled by WAL alone
+  max_wal_size = 128MB
+  min_wal_size = 32MB
+  # logging used by catalog/logs/application.yaml
+  log_lock_waits = on
+  deadlock_timeout = 1s
+  log_checkpoints = on
+  checkpoint_warning = 30s
+  log_min_duration_statement = 1000
+  # SQLSTATE 코드를 줄마다 남긴다 (catalog/logs, KG의 sqlstates): "<시각> [<pid>] <SQLSTATE> ERROR:  ..."
+  log_line_prefix = '%m [%p] %e '
+  # work_mem을 넘쳐 디스크에 쓴 정렬·해시 임시 파일 (KG app_temp_spill)
+  log_temp_files = 10MB
+# postgres_exporter custom queries (metric = <name>_<column>)
+queries.yaml: |
+  pg_blocked:
+    query: "SELECT count(*) AS backends FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0"
+    metrics:
+      - backends: {usage: GAUGE, description: "Backends blocked by another backend's lock"}
+  pg_backend_wait:
+    query: "SELECT coalesce(wait_event_type, 'CPU') AS wait_event_type, coalesce(wait_event, 'CPU') AS wait_event, count(*) AS backends FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY 1, 2"
+    metrics:
+      - wait_event_type: {usage: LABEL, description: "wait_event_type (CPU = not waiting)"}
+      - wait_event: {usage: LABEL, description: "wait_event name, e.g. relation, WALSync (CPU = not waiting)"}
+      - backends: {usage: GAUGE, description: "Active client backends"}
+  pg_longest_query:
+    query: "SELECT greatest(0, coalesce(max(extract(epoch FROM now() - query_start)), 0)) AS seconds FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' AND pid <> pg_backend_pid()"
+    metrics:
+      - seconds: {usage: GAUGE, description: "Longest running active query"}
+  # pg_locks_count(exporter 기본)는 잡은 락과 기다리는 락을 섞어 센다. 기다리는 것만, 모드별로 (0도 낸다)
+  pg_lock_waiting:
+    query: "SELECT m.mode, count(l.pid) AS backends FROM unnest(ARRAY['AccessShareLock','RowShareLock','RowExclusiveLock','ShareUpdateExclusiveLock','ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock']) AS m(mode) LEFT JOIN pg_locks l ON l.mode = m.mode AND NOT l.granted GROUP BY 1"
+    metrics:
+      - mode: {usage: LABEL, description: "Lock mode"}
+      - backends: {usage: GAUGE, description: "Lock requests waiting (not granted)"}
+  # vacuum이 dead row를 못 지우게 하는 것 / wraparound까지 남은 거리 (KG app_table_bloat, app_xid_wraparound_risk)
+  pg_xid:
+    query: "SELECT (SELECT max(age(datfrozenxid)) FROM pg_database) AS frozen_age, (SELECT coalesce(max(age(backend_xmin)), 0) FROM pg_stat_activity) AS oldest_xmin_age"
+    metrics:
+      - frozen_age: {usage: GAUGE, description: "Oldest database datfrozenxid age (XIDs since last freeze)"}
+      - oldest_xmin_age: {usage: GAUGE, description: "Age of the oldest snapshot xmin held by a backend"}
+  pg_xmin_holder:
+    query: "SELECT (SELECT count(*) FROM pg_replication_slots WHERE NOT active) AS inactive_slots, (SELECT count(*) FROM pg_prepared_xacts) AS prepared_xacts"
+    metrics:
+      - inactive_slots: {usage: GAUGE, description: "Replication slots without a consumer (hold WAL and xmin)"}
+      - prepared_xacts: {usage: GAUGE, description: "Prepared (two-phase) transactions left open (hold xmin and locks)"}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: postgres-config
   labels: {{- include "so.labels" "postgres" | nindent 4 }}
 data:
-  postgresql.conf: |
-    listen_addresses = '*'
-    shared_buffers = 32MB
-    max_connections = 50
-    # keep WAL small so the small PVC is not filled by WAL alone
-    max_wal_size = 128MB
-    min_wal_size = 32MB
-    # logging used by catalog/logs/application.yaml
-    log_lock_waits = on
-    deadlock_timeout = 1s
-    log_checkpoints = on
-    checkpoint_warning = 30s
-    log_min_duration_statement = 1000
-  # postgres_exporter custom queries (metric = <name>_<column>)
-  queries.yaml: |
-    pg_blocked:
-      query: "SELECT count(*) AS backends FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0"
-      metrics:
-        - backends: {usage: GAUGE, description: "Backends blocked by another backend's lock"}
-    pg_backend_wait:
-      query: "SELECT coalesce(wait_event_type, 'CPU') AS wait_event_type, count(*) AS backends FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY 1"
-      metrics:
-        - wait_event_type: {usage: LABEL, description: "wait_event_type (CPU = not waiting)"}
-        - backends: {usage: GAUGE, description: "Active client backends"}
-    pg_longest_query:
-      query: "SELECT greatest(0, coalesce(max(extract(epoch FROM now() - query_start)), 0)) AS seconds FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' AND pid <> pg_backend_pid()"
-      metrics:
-        - seconds: {usage: GAUGE, description: "Longest running active query"}
+  {{- include "so.postgresConfigData" . | nindent 2 }}
 ---
 apiVersion: v1
 kind: Service
@@ -59,7 +85,7 @@ spec:
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9187"
-        checksum/config: {{ .Values.postgres | toJson | sha256sum | trunc 12 }}
+        checksum/config: {{ list .Values.postgres (include "so.postgresConfigData" .) | toJson | sha256sum | trunc 12 }}
     spec:
       terminationGracePeriodSeconds: 10
       # 공식 이미지의 postgres 유저(uid 999)로 바로 실행 (restricted는 root 시작 금지)
@@ -88,8 +114,11 @@ spec:
           args: ["--extend.query-path=/etc/exporter/queries.yaml"]
           {{- include "so.containerSecurity" . | nindent 10 }}
           env:
+            # lock_timeout/statement_timeout: DDL이 ACCESS EXCLUSIVE를 기다리며 락 큐를 막으면 pg_stat_user_tables 수집
+            # 쿼리도 그 뒤에 줄을 서서 스크레이프 전체가 타임아웃 -> pg 메트릭이 전부 사라진다(KG app_ddl_lock_queue를
+            # 볼 수 없게 됨). 1초 뒤 그 수집기만 55P03으로 실패하고 나머지 메트릭은 계속 나온다
             - name: DATA_SOURCE_NAME
-              value: "postgresql://{{ .Values.postgres.user }}:{{ .Values.postgres.password }}@localhost:5432/{{ .Values.postgres.database }}?sslmode=disable"
+              value: "postgresql://{{ .Values.postgres.user }}:{{ .Values.postgres.password }}@localhost:5432/{{ .Values.postgres.database }}?sslmode=disable&lock_timeout=1000&statement_timeout=5000"
           ports:
             - {name: metrics, containerPort: 9187}
           resources: {{- toYaml .Values.postgres.exporter.resources | nindent 12 }}

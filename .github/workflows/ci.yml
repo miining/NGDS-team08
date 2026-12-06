@@ -12,6 +12,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: python3 -m py_compile src/*.py scripts/seed_kg.py
       - run: bash -n scripts/faults/*.sh
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: {version: "0.13.6"}   # Dockerfile과 같은 uv
+      - run: uv sync --frozen
+      # KG 검증: 없는 metric·log·노드 참조, 중복 id, gate 형식, 막다른 노드, 도달 불가 노드 (Neo4j 없이)
+      - run: uv run python scripts/seed_kg.py --check
+      # 단위 테스트: KG 검증기(tests/test_kg.py), 장애 주입 tool(tests/test_faults.py, k8s mock)
+      - run: uv run python -m unittest discover -s tests
       - uses: azure/setup-helm@v4
       - run: |
           helm lint charts/ngds charts/ngds-monitoring
