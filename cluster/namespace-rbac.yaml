@@ -113,6 +113,50 @@ subjects:
   - {kind: Group, name: ngds-ci, apiGroup: rbac.authorization.k8s.io}
 roleRef: {kind: Role, name: ngds-ci, apiGroup: rbac.authorization.k8s.io}
 ---
+# MCP 서버의 장애 주입 tool 전용 (charts/ngds mcp.faultTools=true). ngds-ci가 SA·Role을 못 만들어서 차트가 아니라 여기서 만든다.
+# ngds는 Pod Security restricted라 이 SA로 만드는 파드도 비루트·권한 없음으로만 뜬다 → 파드 생성으로 노드 권한을 얻을 수 없다.
+# Secret 권한 없음: helm 대신 postgres StatefulSet만 직접 패치한다. 회수: kubectl delete rolebinding -n ngds ngds-mcp-faults
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp
+  namespace: ngds
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ngds-mcp-faults
+  namespace: ngds
+rules:
+  # 부하 파드 생성, postgres-0 Ready·부하 파드 확인, 라벨 fault=load 목록
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create]
+  # 삭제는 부하 파드 이름만 (postgres-0·neo4j·mcp 파드는 못 지운다)
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [pgload-oom, pgload-cpu, pgload-disk, pgload-lock-holder, pgload-lock]
+    verbs: [delete]
+  # postgres-0 안에서만 psql·pgbench·df·dd·rm. Python 클라이언트는 WebSocket(GET)으로 exec해서 1.35 미만 클러스터는 get으로 검사한다
+  - apiGroups: [""]
+    resources: [pods/exec]
+    resourceNames: [postgres-0]
+    verbs: [get, create]
+  # limit 패치와 rollout 확인 (status는 GET 응답에 포함돼 statefulsets/status는 필요 없다)
+  - apiGroups: ["apps"]
+    resources: [statefulsets]
+    resourceNames: [postgres]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ngds-mcp-faults
+  namespace: ngds
+subjects:
+  - {kind: ServiceAccount, name: mcp, namespace: ngds}
+roleRef: {kind: Role, name: ngds-mcp-faults, apiGroup: rbac.authorization.k8s.io}
+---
 # ---- 수집기 배포 (NGDS 레포 .github/workflows/monitoring.yml, Environment "monitoring" 승인 후) ----
 # 그룹 ngds-monitoring-ci 인증서는 러너 디스크가 아니라 GitHub Environment secret에만 있다 (cluster/runner-setup.sh가 갱신).
 # privileged 네임스페이스라 이 권한 = 노드 root와 같다 → main 브랜치 + 관리자 승인을 거친 job만 받는다.

@@ -10,7 +10,7 @@ postgres:
   storageClass: ""
   # node filesystem (node-exporter mountpoint) that holds the PVC; "/" for local-path style storage
   nodeMountpoint: /
-  # small limits so faults are easy to inject (scripts/faults/*.sh patch these)
+  # small limits so faults are easy to inject (scripts/faults/*.sh and MCP inject_fault patch these, clear restores them)
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 384Mi}
@@ -36,6 +36,8 @@ mcp:
   lbSourceRanges: ["192.168.45.238/32"]  # bastion(LXC 113)만
   prometheusUrl: http://prometheus.ngds-monitoring:9090
   lokiUrl: http://loki.ngds-monitoring:3100
+  # 장애 주입 tool(inject_fault·clear_faults·fault_status). true면 SA mcp로 뜬다 → 관리자가 make cluster-init로 SA·Role을 먼저 만들어야 한다
+  faultTools: true
   resources:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {cpu: 500m, memory: 512Mi}

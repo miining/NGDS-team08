@@ -114,6 +114,7 @@ MCP 클라이언트 연결:
 - `make mcp-dev [TRANSPORT=http]`: 로컬 서버 실행
 - `make status`: 파드 상태 확인
 - `make down`: 릴리스와 PVC 삭제
+- `uv run python -m unittest discover -s tests`: 장애 주입 tool 단위 테스트 (클러스터 없이 k8s 클라이언트를 mock)
 
 ## 장애 주입 (`eval/scenarios.md` 참고)
 
@@ -127,20 +128,36 @@ MCP 클라이언트 연결:
 
 다음 시나리오 전에 5분 이상 기다린다. 기본 window가 5m이라 이전 장애 신호가 남는다.
 
+### MCP tool로 장애 주입
+
+MCP 클라이언트에서도 같은 장애를 넣고 뺄 수 있다. 통제된 실험용이다.
+
+| tool | 하는 일 |
+|---|---|
+| `inject_fault(kind, confirm, disk_mode)` | `kind`: `oom`·`cpu`·`disk`·`lock` (위 `make fault-*`와 동작이 같다). `confirm=true`가 아니면 할 일만 설명하고 거부한다. `disk_mode`: `bytes`(기본)·`inodes`, 볼륨 여유가 5GB를 넘으면 거부 |
+| `clear_faults()` | 부하 파드(`fault=load`) 삭제, 채운 파일 삭제, postgres limit을 차트 기본값으로 복원, postgres-0 Ready 대기, 남은 클라이언트 연결 종료 |
+| `fault_status()` | 현재 postgres limit과 기본값 비교, 부하 파드, 채운 파일 유무 |
+
+- 켜고 끄기: `mcp.faultTools` (기본 `true`). `false`면 tool이 등록되지 않고, mcp 파드는 기본 SA에 토큰도 마운트하지 않는다.
+- helm을 쓰지 않는다. SA `mcp`로 postgres StatefulSet의 컨테이너 limit만 strategic merge patch하고 rollout을 기다린다. 복원값은 차트가 넣는 `PG_DEFAULT_CPU_LIMIT`·`PG_DEFAULT_MEM_LIMIT`(= `postgres.resources.limits`)이다.
+- SA·Role은 차트가 만들지 않는다(앱 러너 `ngds-ci`는 RBAC를 못 만든다). `faultTools: true`로 배포하기 전에 관리자가 `make cluster-init`로 `cluster/namespace-rbac.yaml`의 SA `mcp`·Role `ngds-mcp-faults`를 먼저 적용해야 한다. SA가 없으면 mcp 파드가 생성되지 않는다.
+- `make fault-*`로 넣은 장애는 `make fault-clear`로 뺀다. 스크립트는 helm 값을 바꾸므로 mcp 파드의 `PG_DEFAULT_*`도 같이 바뀐다.
+
 ## 파일 설명
 
 ### 루트
 | 파일 | 용도 |
 |---|---|
 | `Makefile` | `image`, `deploy`, `seed`, `up`, `pf`, `mcp-dev`, `fault-*`, `status`, `down` |
-| `pyproject.toml`, `uv.lock` | Python 의존성(fastmcp, neo4j, httpx, pyyaml, python-dotenv). lock으로 이미지 빌드를 재현 |
+| `pyproject.toml`, `uv.lock` | Python 의존성(fastmcp, neo4j, httpx, pyyaml, python-dotenv, kubernetes). lock으로 이미지 빌드를 재현 |
 | `Dockerfile` | python:3.13-slim + uv, 비루트 유저, `/health` HEALTHCHECK. `python src/server.py`로 직접 실행 |
 | `.env.example` | 로컬 실행용 백엔드 주소와 대상 namespace/pod/mountpoint |
 
 ### `src/` — MCP 서버
 | 파일 | 용도 |
 |---|---|
-| `server.py` | FastMCP 인스턴스, `instructions`(STEP 순서), tool 9개, `/health`. `get_diagnosis`의 Cypher도 여기 있다 |
+| `server.py` | FastMCP 인스턴스, `instructions`(STEP 순서), 조회 tool 9개 + 장애 주입 tool 3개(`ENABLE_FAULT_TOOLS=true`일 때만), `/health`. `get_diagnosis`의 Cypher도 여기 있다 |
+| `faults.py` | 장애 주입 구현. Kubernetes API(in-cluster SA)로 StatefulSet 패치, postgres-0 exec, 부하 파드 생성·삭제 |
 | `health.py` | `check_health` 구현. probe를 병렬 실행하고 임계값으로 ok/warn/anomaly 판정, 이상 probe 정렬 |
 | `catalog.py` | catalog YAML 로드, 플레이스홀더(`{namespace}{pod}{container}{window}{mountpoint}`) 치환 |
 | `prom_client.py` | Prometheus instant / range 쿼리 |
@@ -187,7 +204,7 @@ MCP 클라이언트 연결:
 ### `cluster/` (관리자)
 | 파일 | 용도 |
 |---|---|
-| `namespace-rbac.yaml` | 네임스페이스 2개(PSA 라벨), 팀원(`ngds-devs`)·앱 러너(`ngds-ci`) Role |
+| `namespace-rbac.yaml` | 네임스페이스 2개(PSA 라벨), 팀원(`ngds-devs`)·앱 러너(`ngds-ci`) Role, MCP 장애 주입용 SA `mcp`·Role `ngds-mcp-faults` |
 | `issue-kubeconfig.sh` | CSR API로 90일 kubeconfig 발급 |
 | `runner-setup.sh` | 앱 러너 LXC 112 등록·kubeconfig 갱신 |
 
