@@ -33,9 +33,14 @@ def tool_names(server) -> set[str]:
     return {t.name for t in asyncio.run(server.mcp.list_tools())}
 
 
+AUD = "test-aud-tag"
+
+
 def token(key=KEY, **claims) -> str:
-    claims = {"iss": access.TEAM, "exp": int(time.time()) + 300, "email": "a@example.com", **claims}
-    return jwt.encode(claims, key, algorithm="RS256", headers={"kid": "test"})
+    """Cloudflare Access-shaped JWT; pass claim=None to drop a claim."""
+    claims = {"iss": access.TEAM, "exp": int(time.time()) + 300, "aud": [AUD], "email": "a@example.com", **claims}
+    return jwt.encode({k: v for k, v in claims.items() if v is not None}, key, algorithm="RS256",
+                      headers={"kid": "test"})
 
 
 class FaultToolsTest(unittest.TestCase):
@@ -79,25 +84,41 @@ class AccessJwtTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = load_server(True)
 
-    def call_inject(self, headers: dict) -> dict:
+    def call(self, tool: str, headers: dict, aud: str = AUD) -> dict:
         with mock.patch.object(access._jwks, "fetch_data", return_value=JWKS), \
+                mock.patch.object(access.config, "CF_ACCESS_AUD", aud), \
                 mock.patch.object(self.server, "get_http_headers", return_value=headers), \
                 mock.patch.object(faults, "_api", side_effect=AssertionError("k8s called")):
-            return asyncio.run(self.server.inject_fault("oom"))
+            return asyncio.run(getattr(self.server, tool)(*(["oom"] if tool == "inject_fault" else [])))
 
     def test_missing_header_refused(self):
-        with mock.patch.object(faults, "_api", side_effect=AssertionError("k8s called")):
+        with mock.patch.object(access.config, "CF_ACCESS_AUD", AUD), \
+                mock.patch.object(faults, "_api", side_effect=AssertionError("k8s called")):
             r = asyncio.run(self.server.clear_faults())  # no HTTP request at all (stdio)
         self.assertIn("Cf-Access-Jwt-Assertion", r["error"])
-        self.assertIn("Cf-Access-Jwt-Assertion", self.call_inject({})["error"])
+        self.assertIn("Cf-Access-Jwt-Assertion", self.call("inject_fault", {})["error"])
+
+    def test_empty_aud_refuses_everything(self):
+        for tool in ("inject_fault", "clear_faults"):
+            r = self.call(tool, {access.HEADER: token()}, aud="")
+            self.assertIn("CF_ACCESS_AUD not configured", r["error"])
 
     def test_bad_signature_refused(self):
         other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        r = self.call_inject({access.HEADER: token(other)})
+        r = self.call("inject_fault", {access.HEADER: token(other)})
         self.assertIn("invalid Cloudflare Access JWT", r["error"])
 
+    def test_wrong_or_missing_aud_refused(self):
+        for aud in (["another-app"], None):
+            r = self.call("inject_fault", {access.HEADER: token(aud=aud)})
+            self.assertIn("invalid Cloudflare Access JWT", r["error"])
+
+    def test_token_without_email_refused(self):
+        r = self.call("clear_faults", {access.HEADER: token(email=None)})
+        self.assertIn("no email claim", r["error"])
+
     def test_valid_token_allowed(self):
-        r = self.call_inject({access.HEADER: token()})
+        r = self.call("inject_fault", {access.HEADER: token()})
         self.assertNotIn("error", r)
         self.assertIn("would_do", r)  # got past the JWT check to the confirm=false refusal
 
