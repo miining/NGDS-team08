@@ -10,7 +10,7 @@ postgres:
   storageClass: ""
   # node filesystem (node-exporter mountpoint) that holds the PVC; "/" for local-path style storage
   nodeMountpoint: /
-  # small limits so faults are easy to inject (scripts/faults/*.sh patch these)
+  # small limits so faults are easy to inject (scripts/faults/*.sh and MCP inject_fault patch these, clear restores them)
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 384Mi}
@@ -36,6 +36,13 @@ mcp:
   lbSourceRanges: ["192.168.45.238/32"]  # bastion(LXC 113)만
   prometheusUrl: http://prometheus.ngds-monitoring:9090
   lokiUrl: http://loki.ngds-monitoring:3100
+  # 장애 주입 tool(inject_fault·clear_faults·fault_status). true면 SA mcp로 뜬다 → 관리자가 make cluster-init로 SA·Role을 먼저 만들어야 한다
+  faultTools: true
+  # inject_fault·clear_faults는 Cloudflare Access JWT(Cf-Access-Jwt-Assertion)가 있어야 돈다.
+  # accessAud: mcp.sh1220.com Access 애플리케이션의 AUD 태그(비밀 아님). 비우면 inject/clear는 전부 거부된다
+  # faultAllowedEmails: 허용 이메일 쉼표 목록(선택, 비우면 Access 통과자 전원). 공개 레포라 팀원 이메일은 커밋하지 않는다
+  accessAud: "d07171087164e52bf63d3cbf1c6466ac4c16914dc0845ce670495cdfc25e2585"
+  faultAllowedEmails: ""
   resources:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {cpu: 500m, memory: 512Mi}

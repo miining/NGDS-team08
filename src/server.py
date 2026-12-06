@@ -1,13 +1,19 @@
-"""Semantic Observability MCP server (read-only RCA tools)."""
+"""Semantic Observability MCP server (read-only RCA tools; fault injection tools behind ENABLE_FAULT_TOOLS)."""
 import argparse
 import asyncio
 import json
+import logging
+from typing import Literal
 
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_http_headers
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
+import access
 import catalog
+import config
+import faults
 import health
 import loki_client
 import neo4j_client
@@ -34,6 +40,16 @@ Final answer: root-cause layer, root-cause node, the causal chain walked, and th
 metric/log values that confirmed each hop. Use list_* tools to discover valid ids.
 run_promql/run_logql are for ad-hoc confirmation only.
 """
+
+FAULT_INSTRUCTIONS = """
+FAULT TOOLS (controlled experiments only): inject_fault / clear_faults / fault_status act on
+the live postgres workload. Call inject_fault only when the user explicitly asks for an
+experiment; it refuses unless confirm=true. inject_fault/clear_faults only run through the
+Cloudflare Access endpoint (Cf-Access-Jwt-Assertion header). After clear_faults, wait
+~5 minutes before diagnosing: the default 5m window still holds the previous fault's signals.
+"""
+if config.ENABLE_FAULT_TOOLS:
+    INSTRUCTIONS += FAULT_INSTRUCTIONS
 
 mcp = FastMCP("semantic-observability", instructions=INSTRUCTIONS)
 
@@ -221,6 +237,46 @@ async def list_diagnostic_nodes() -> list[dict]:
     """All KG diagnostic node ids (for get_diagnosis) with layer, entry and terminal flags."""
     rows = await asyncio.to_thread(neo4j_client.read, CY_SUMMARY)
     return [{k: r[k] for k in ("id", "title", "layer", "entry", "terminal")} for r in rows]
+
+
+# ---------- fault injection (registered only with ENABLE_FAULT_TOOLS=true) ----------
+
+async def _access_denied(tool: str) -> dict | None:
+    """None if the request carries a valid Cloudflare Access JWT, else the refusal to return."""
+    token = get_http_headers(include={access.HEADER}).get(access.HEADER)
+    try:
+        who = await asyncio.to_thread(access.verify, token)
+    except access.Denied as e:
+        return {"refused": True, "error": str(e)}
+    logging.getLogger("faults").warning("%s called by %s", tool, who)  # audit trail in pod logs (Loki)
+    return None
+
+
+if config.ENABLE_FAULT_TOOLS:
+    @mcp.tool
+    async def inject_fault(kind: Literal["oom", "cpu", "disk", "lock"], confirm: bool = False,
+                           disk_mode: Literal["bytes", "inodes"] = "bytes") -> dict:
+        """Controlled experiment: inject one fault into the postgres workload (same as `make fault-*`).
+        oom: memory limit 256Mi + memory-heavy sorts. cpu: CPU limit 100m + CPU-heavy pgbench.
+        disk: fill the data PVC (disk_mode bytes|inodes) + write load. lock: lock holder + contention.
+        Without confirm=true it only describes what it would do. Requires a Cloudflare Access JWT."""
+        if denied := await _access_denied("inject_fault"):
+            return denied
+        return await asyncio.to_thread(faults.inject, kind, confirm, disk_mode)
+
+    @mcp.tool
+    async def clear_faults() -> dict:
+        """Revert all faults: delete fault=load pods, remove fill files, restore postgres limits to the
+        chart defaults, wait for postgres-0 Ready, terminate leftover client backends.
+        Requires a Cloudflare Access JWT."""
+        if denied := await _access_denied("clear_faults"):
+            return denied
+        return await asyncio.to_thread(faults.clear)
+
+    @mcp.tool
+    async def fault_status() -> dict:
+        """Current postgres limits vs chart defaults, running fault=load pods, and fill files on the PVC."""
+        return await asyncio.to_thread(faults.status)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,13 @@ spec:
     metadata:
       labels: {{- include "so.labels" "mcp" | nindent 8 }}
     spec:
+      {{- if .Values.mcp.faultTools }}
+      # 장애 주입 tool: SA mcp(cluster/namespace-rbac.yaml, Role ngds-mcp-faults)로 postgres StatefulSet 패치·부하 파드 생성
+      serviceAccountName: mcp
+      automountServiceAccountToken: true
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
       {{- include "so.podSecurity" 10001 | nindent 6 }}
       containers:
         - name: mcp
@@ -47,6 +54,14 @@ spec:
             - {name: TARGET_NAMESPACE, value: {{ .Release.Namespace | quote }}}
             - {name: TARGET_POD, value: "postgres-.*"}
             - {name: DATA_MOUNTPOINT, value: {{ .Values.postgres.nodeMountpoint | quote }}}
+            {{- if .Values.mcp.faultTools }}
+            - {name: ENABLE_FAULT_TOOLS, value: "true"}
+            # clear_faults가 되돌릴 postgres limit (차트 기본값)
+            - {name: PG_DEFAULT_CPU_LIMIT, value: {{ .Values.postgres.resources.limits.cpu | quote }}}
+            - {name: PG_DEFAULT_MEM_LIMIT, value: {{ .Values.postgres.resources.limits.memory | quote }}}
+            - {name: CF_ACCESS_AUD, value: {{ .Values.mcp.accessAud | quote }}}
+            - {name: FAULT_ALLOWED_EMAILS, value: {{ .Values.mcp.faultAllowedEmails | quote }}}
+            {{- end }}
           ports:
             - {name: http, containerPort: {{ .Values.mcp.port }}}
           readinessProbe:

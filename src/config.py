@@ -23,3 +23,13 @@ TARGET_CONTAINER = os.getenv("TARGET_CONTAINER", "postgres")
 DATA_MOUNTPOINT = os.getenv("DATA_MOUNTPOINT", "/")
 
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "15"))
+
+# Fault injection tools (faults.py). Off unless the chart sets mcp.faultTools=true
+ENABLE_FAULT_TOOLS = os.getenv("ENABLE_FAULT_TOOLS", "").lower() == "true"
+# postgres limits that clear_faults restores (chart: .Values.postgres.resources.limits)
+PG_DEFAULT_CPU_LIMIT = os.getenv("PG_DEFAULT_CPU_LIMIT", "1")
+PG_DEFAULT_MEM_LIMIT = os.getenv("PG_DEFAULT_MEM_LIMIT", "384Mi")
+# Cloudflare Access JWT check for inject_fault/clear_faults (access.py): aud tag required (empty = refuse all),
+# email allowlist optional
+CF_ACCESS_AUD = os.getenv("CF_ACCESS_AUD", "")
+FAULT_ALLOWED_EMAILS = {e.strip().lower() for e in os.getenv("FAULT_ALLOWED_EMAILS", "").split(",") if e.strip()}
